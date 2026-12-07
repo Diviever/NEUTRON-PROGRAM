@@ -57,38 +57,68 @@ class Material:
     name       str
     potential  float, µeV — neutron effective potential
     epsilon    complex   — X-ray dielectric permittivity ε = ε' + iε'' at the X-ray energy in use
-    sigma      float, Å  — rms roughness of the UPPER boundary of every layer of this material
+    sigma      float, Å  — default rms roughness of the UPPER boundary of every layer of this material
+    layer_sigmas   individual upper-boundary roughnesses (Å), indexed by period, top first
+    individual_sigma   use layer_sigmas for the periods that have individual values
     profile    [w_erf, w_lin, w_exp], each 0 … 1 — shape of that boundary: mix of the three steps
                (see step_fraction; [1, 0, 0] = pure erf, Gaussian roughness)
-    mode       "linear", "poly" or "user" — which of the three descriptions gives the thicknesses:
+    mode       "linear", "poly", "user", "stack" or "hybrid" — how the thicknesses are specified:
     linear     [d_start, d_end]   thickness (Å) at t = 0 (substrate side) and t = 1 (top side)
     poly       [c0, c1, c2, ...]  d(t) = c0 + c1·t + c2·t² + ...   (Å)
     user       [d_1, d_2, ...]    thickness (Å) in every period, TOP period first (e.g. from a structure file)
+    stack      [(count, d), ...]   runs of equal per-layer thickness d (Å), TOP group first
+    hybrid     one contiguous stack section plus a linear or polynomial law on the full-depth coordinate
+    thickness_drift  signed linear drift (% of nominal thickness per period, positive towards the substrate)
 
-    thicknesses(N) gives the array actually used: the thickness in each of the N periods, top period first.
+    thicknesses(N) gives the nominal thickness in each of the N periods, top period first.
     t is the relative position of a period: t = 1 for the top period, t = 0 for the one on the substrate.
     """
 
     def __init__(self, name, potential, linear=(50.0, 50.0), degree=4, epsilon=1.0 + 0.0j, sigma=0.0,
-                 profile=(1.0, 0.0, 0.0)):
+                 profile=(1.0, 0.0, 0.0), thickness_drift=0.0):
         self.name = name
         self.potential = float(potential)
         self.epsilon = complex(epsilon)
         self.sigma = float(sigma)
+        self.layer_sigmas = np.zeros(0)
+        self.individual_sigma = False
         self.profile = np.array(profile, dtype=float)       # weights of erf, lin, exp
+        self.thickness_drift = float(thickness_drift)
         self.linear = np.array(linear, dtype=float)
         self.poly = np.zeros(degree + 1)
         self.user = np.zeros(0)
+        self.stack = ()
+        self.hybrid_stack = ()
+        self.hybrid_law = "linear"
+        self.hybrid_repeats = 1
+        self.hybrid_periods = 0
+        self.hybrid_substrate = True
         self.mode = "linear"
+
+    def continuous_thickness(self, t, law):
+        if law == "linear":
+            return self.linear[0] + (self.linear[1] - self.linear[0]) * t
+        return np.polynomial.polynomial.polyval(t, self.poly)
 
     def thickness(self, t):
         """Thickness at relative position t (a number or an array of numbers)."""
 
-        if self.mode == "linear":
-            return self.linear[0] + (self.linear[1] - self.linear[0]) * t
-        
-        if self.mode == "poly":
-            return np.polynomial.polynomial.polyval(t, self.poly)
+        if self.mode in ("linear", "poly"):
+            return self.continuous_thickness(t, self.mode)
+        if self.mode == "hybrid":
+            N = self.hybrid_repeats
+            count = self.stack_period_count(N)
+            values = self.continuous_thickness(np.asarray(t), self.hybrid_law)
+            if not count:
+                return values
+            index = np.clip(np.rint((1.0 - np.asarray(t)) * (N - 1)), 0, N - 1).astype(int)
+            in_stack = index >= N - count if self.hybrid_substrate else index < count
+            return np.where(in_stack, self.thicknesses(N)[index], values)
+        if self.mode == "stack":
+            ends = np.cumsum([count for count, _ in self.stack])
+            widths = np.array([width for _, width in self.stack], dtype=float)
+            periods = np.clip(np.rint((1.0 - np.asarray(t)) * (ends[-1] - 1)), 0, ends[-1] - 1)
+            return widths[np.searchsorted(ends, periods, side="right")]
         
         values = self.user[::-1]                            # user values from the substrate (t = 0) up
 
@@ -99,8 +129,19 @@ class Material:
 
     def thicknesses(self, N):
         """Thickness array: one value per period, top period first. A user array of length N is used as it is;
-        for any other N (and for the linear / polynomial laws) d(t) is sampled at t = 1 … 0."""
+        for any other N (and for the linear / polynomial laws) d(t) is sampled at t = 1 … 0.
+        Stack and hybrid modes expand their groups directly without interpolation."""
 
+        if self.mode in ("stack", "hybrid"):
+            groups = self.stack_groups(N)
+            stack = np.repeat([width for _, width in groups], [count for count, _ in groups])
+            if self.mode == "stack":
+                return stack
+            profile = self.reference_thicknesses(N)
+            if stack.size:
+                section = slice(-stack.size, None) if self.hybrid_substrate else slice(0, stack.size)
+                profile[section] = stack
+            return profile
         if self.mode == "user" and self.user.size == N:
             return self.user.copy()
         
@@ -108,31 +149,99 @@ class Material:
 
         return np.asarray(self.thickness(t), dtype=float) * np.ones(N)
 
-    def switch_to_poly(self):
+    def reference_thicknesses(self, N):
+        """Nominal profile used to locate the hybrid boundary before replacing its stack section."""
+        if self.mode != "hybrid":
+            return self.thicknesses(N)
+        t = np.linspace(1.0, 0.0, N) if N > 1 else np.zeros(N)
+        return self.continuous_thickness(t, self.hybrid_law)
+
+    def stack_period_count(self, N):
+        return min(N, self.hybrid_periods) if self.mode == "hybrid" else N
+
+    def stack_groups(self, N):
+        """Effective groups at N periods. Shorter structures end earlier, and the final group fills any remainder."""
+        stored = self.hybrid_stack if self.mode == "hybrid" else self.stack
+        groups = []
+        remaining = self.stack_period_count(N)
+        for index, (count, width) in enumerate(stored):
+            if remaining <= 0:
+                break
+            count = remaining if index == len(stored) - 1 else min(count, remaining)
+            groups.append((count, width))
+            remaining -= count
+        return groups
+
+    def set_stack_groups(self, groups):
+        if self.mode == "hybrid":
+            self.hybrid_stack = tuple(groups)
+        else:
+            self.stack = tuple(groups)
+
+    def switch_to_stack(self, N):
+        """Use the saved groups, or start with one group of the current mean layer thickness."""
+        if not self.stack:
+            width = float(np.maximum(self.thicknesses(N), 0.0).mean())
+            self.stack = ((N, width),)
+        self.mode = "stack"
+
+    def switch_to_hybrid(self):
+        if not self.hybrid_stack and self.mode in ("linear", "poly"):
+            self.hybrid_law = self.mode
+        self.mode = "hybrid"
+
+    def set_hybrid_boundary(self, N, count, substrate_side):
+        """Move the shared boundary; initialise a new stack from the reference section's mean."""
+        self.hybrid_repeats = N
+        self.hybrid_periods = min(max(0, count), N)
+        self.hybrid_substrate = substrate_side
+        if self.hybrid_periods and not self.hybrid_stack:
+            reference = self.reference_thicknesses(N)
+            size = self.hybrid_periods
+            section = reference[-size:] if substrate_side else reference[:size]
+            self.hybrid_stack = ((size, float(np.maximum(section, 0.0).mean())),)
+
+    def roughnesses(self, N):
+        """Upper-boundary roughness by period. New periods use the material's default σ."""
+        values = np.full(N, self.sigma, dtype=float)
+        if self.individual_sigma:
+            count = min(N, self.layer_sigmas.size)
+            values[:count] = self.layer_sigmas[:count]
+        return values
+
+    def set_layer_sigmas(self, values):
+        """Update the available periods, keeping values beyond the current period count."""
+        self.layer_sigmas = np.concatenate((values, self.layer_sigmas[len(values):]))
+
+    def switch_to_poly(self, N=None):
         """Poly mode that starts from the current thicknesses: the straight line (c0 = d_start,
-        c1 = d_end − d_start), or a least-squares fit of the user array."""
+        c1 = d_end − d_start), or a least-squares fit of the user or stack array."""
 
         degree = len(self.poly) - 1
-        self.poly[:] = 0.0
-
-        if self.mode == "user" and self.user.size > 1:
-            t = np.linspace(1.0, 0.0, self.user.size)
-            fit = np.polynomial.polynomial.polyfit(t, self.user, min(degree, self.user.size - 1))
-            self.poly[:fit.size] = fit
-
-        elif self.mode == "user":
-            self.poly[0] = self.user[0] if self.user.size else 0.0
+        if self.mode in ("user", "stack", "hybrid"):
+            values = self.user
+            if self.mode == "stack":
+                values = self.thicknesses(N if N is not None else sum(count for count, _ in self.stack))
+            elif self.mode == "hybrid":
+                values = self.thicknesses(N if N is not None else self.hybrid_repeats)
+            self.poly.fill(0.0)
+            if values.size > 1:
+                t = np.linspace(1.0, 0.0, values.size)
+                fit = np.polynomial.polynomial.polyfit(t, values, min(degree, values.size - 1))
+                self.poly[:fit.size] = fit
+            elif values.size:
+                self.poly[0] = values[0]
 
         else:
+            self.poly.fill(0.0)
             self.poly[0] = self.linear[0]
             self.poly[1] = self.linear[1] - self.linear[0]
         self.mode = "poly"
 
     def switch_to_user(self, N):
-        """User mode. A user array that is already there (e.g. from a file) is kept;
-        otherwise it starts from the current thicknesses of the N periods."""
+        """Use the saved user array, or expand the current stack, hybrid or new profile."""
 
-        if self.user.size == 0:
+        if self.mode in ("stack", "hybrid") or self.user.size == 0:
             self.user = np.maximum(self.thicknesses(N), 0.0)
         self.mode = "user"
 
@@ -143,6 +252,16 @@ class Material:
         n = min(len(self.poly), len(new_poly))
         new_poly[:n] = self.poly[:n]
         self.poly = new_poly
+
+
+def hybrid_period_limit(materials, N, threshold, substrate_side):
+    """Length of the contiguous end section with reference period thickness D ≤ threshold."""
+    periods = sum((np.maximum(material.reference_thicknesses(N), 0.0) for material in materials), np.zeros(N))
+    limit = threshold + 8 * np.spacing(float(threshold))
+    thin = (periods[::-1] if substrate_side else periods) <= limit
+    outside = np.flatnonzero(~thin)
+    count = int(outside[0]) if outside.size else N
+    return count, bool(np.any(thin[count:]))
 
 
 # ==============================================================================
@@ -250,8 +369,8 @@ class Interface:
     """
     The non-ideal parts of the stack: random thickness errors of the layers and how the roughness of the
     boundaries is calculated. The roughness itself belongs to the media
-    (as in Multifitting): material.sigma and material.profile describe the UPPER boundary of every layer of
-    that material, substrate.sigma / substrate.profile the boundary between the last layer and the substrate.
+    (as in Multifitting): material.roughnesses(N) and material.profile describe the UPPER boundary of each
+    layer, substrate.sigma / substrate.profile the boundary between the last layer and the substrate.
 
     The nominal layers keep their thicknesses. Only the profile (V or ε) is blurred:
     the sharp jump at boundary z_b becomes the smooth step  jump · F((z − z_b) / σ_b)  (F = step_fraction).
@@ -283,13 +402,13 @@ class Interface:
         self.thickness_error = float(thickness_error)
         self.error_shape = error_shape
 
-    def thickness_factors(self, n_layers):
-        """1 + e for each of the n layers (all 1 without errors); its own random stream, so chaos and the
-        thickness errors do not change each other's realization."""
+    def thickness_factors(self, n_layers, drift=0.0):
+        """Multipliers 1 + drift + noise. The thickness noise uses a separate random stream from chaos."""
 
+        factors = np.ones(n_layers) + drift
         if self.thickness_error <= 0:
-            return np.ones(n_layers)
-        
+            return factors
+
         random = np.random.default_rng([self.seed, 1])
 
         if self.error_shape == "uniform":
@@ -297,7 +416,7 @@ class Interface:
         else:
             error = random.standard_normal(n_layers)
 
-        return 1.0 + self.thickness_error * error
+        return factors + self.thickness_error * error
 
     def n_slices(self, sigma_b, weights):
         """Number of slices across one transition of width σ_b and this profile (0 for a sharp boundary)."""
@@ -307,6 +426,13 @@ class Interface:
 # ==============================================================================
 # METHOD 1: the layer stack
 # ==============================================================================
+def thickness_drift_offsets(materials, N):
+    """Fractional thickness changes by period (top first) and by material."""
+    centered_period = np.arange(N) - (N - 1) / 2
+    slopes = np.array([material.thickness_drift for material in materials]) / 100.0
+    return centered_period[:, None] * slopes
+
+
 def build_stack(materials, N, ambient, substrate, interface, quantity="potential", graded=None):
     """
     Returns three things, ordered from the ambient medium (first element) to the substrate (last element):
@@ -324,7 +450,7 @@ def build_stack(materials, N, ambient, substrate, interface, quantity="potential
     1. Sharp stack: N periods of all materials in list order; period k uses material.thicknesses(N)[k].
        Every boundary gets the σ and profile of the medium below it. Layers with thickness ≤ 0 (a negative
        polynomial, or a material missing from a period of a file structure) are left out.
-       Thickness errors: every layer thickness × its own random factor (1 + e) (Interface.thickness_factors).
+       Real thickness = nominal thickness × (1 + centered linear drift + random error).
        Chaos: every σ_b is changed by its own random factor (1 + chaos·u).
        interface.method == "factor" (and graded not True): this sharp stack is returned with its roughness.
     2. Graded stack (method "slices", or graded=True e.g. for the depth plots): every boundary with σ > 0 is
@@ -338,21 +464,23 @@ def build_stack(materials, N, ambient, substrate, interface, quantity="potential
     sigmas, shapes = [], []
                                      # σ and profile of the upper boundary of each layer
     layer_thickness = []
+    layer_drift = []
 
     thickness_arrays = [material.thicknesses(N) for material in materials]   # each: N values, top period first
+    sigma_arrays = [material.roughnesses(N) for material in materials]
 
-    for period in range(N):                                 # from the ambient side down to the substrate
-        for material, d in zip(materials, thickness_arrays):
+    for period, offsets in enumerate(thickness_drift_offsets(materials, N)):
+        for material, d, sigma, drift in zip(materials, thickness_arrays, sigma_arrays, offsets):
             if d[period] <= 0:
                 continue
-            sigmas.append(material.sigma)                   # upper boundary of this layer
+            sigmas.append(sigma[period])                    # upper boundary of this layer
             shapes.append(material.profile)
             values.append(getattr(material, quantity))      # material.potential or material.epsilon
             layer_thickness.append(d[period])
+            layer_drift.append(drift)
 
-    # the real thicknesses: ideal × (1 + random error); then the depth of every boundary
-
-    layer_thickness = list(np.maximum(np.array(layer_thickness) * interface.thickness_factors(len(layer_thickness)), 0.0))
+    factors = interface.thickness_factors(len(layer_thickness), layer_drift)
+    layer_thickness = list(np.maximum(np.array(layer_thickness) * factors, 0.0))
     boundaries = list(np.concatenate(([0.0], np.cumsum(layer_thickness))))   # top of each layer, then the substrate
     sigmas.append(substrate.sigma)
     shapes.append(substrate.profile)
@@ -562,6 +690,54 @@ def glancing_angle(q, k):
 def q_from_angle(theta_deg, k):
     """Momentum transfer q (Å⁻¹) at glancing angle θ (degrees)."""
     return 2.0 * k * np.sin(np.radians(np.asarray(theta_deg)))
+
+
+def beam_footprint_factor(q, k, beam_fwhm, sample_length, smoothing=0.5, *,
+                          wings_width=0.25, wings_intensity=0.0, sample_x=0.0, sample_z=0.0):
+    """Fraction of the incident beam intercepted in a specular scan, using Multifitting's beam profile.
+
+    The beam FWHM, wing width, sample length along the beam, and sample offsets are in mm.
+    Smoothing 0 gives a rectangular beam. A zero beam width or sample length disables the correction.
+    """
+    q = np.asarray(q, dtype=float)
+    eps = np.finfo(float).eps
+    if beam_fwhm <= eps or sample_length <= eps:
+        return np.ones_like(q)
+
+    # The main beam is a product of two tanh edges. Its half-maximum at x = FWHM/2
+    # sets the dimensionless steepness a via cosh(a) = 2 + cosh(2*b), with b = 1/smoothing.
+    if smoothing > eps:
+        b = 1.0 / smoothing
+        a = math.acosh(2.0 + math.cosh(2.0 * b)) if b <= 20.0 else 2.0 * b
+        smooth_denominator = 2.0 * a * math.tanh(b)
+        bound = 0.7 + 7.0 * smoothing
+
+    def integrated_intensity(x):
+        if smoothing <= eps:
+            main = np.clip(x + beam_fwhm / 2.0, 0.0, beam_fwhm)
+        else:
+            u = a * np.clip(x / beam_fwhm, -bound, bound)
+            # logaddexp(u, -u) is log(2*cosh(u)) without overflow.
+            log_ratio = np.logaddexp(b + u, -b - u) - np.logaddexp(b - u, u - b)
+            main = beam_fwhm * (0.5 + log_ratio / smooth_denominator)
+        if wings_width > eps and wings_intensity > eps:
+            wings = np.clip(x + wings_width / 2.0, 0.0, wings_width)
+            return (1.0 - wings_intensity) * main + wings_intensity * wings
+        return main
+
+    extent = 10.0 * max(beam_fwhm, wings_width)
+    integral_left, integral_right = integrated_intensity(-extent), integrated_intensity(extent)
+    total = integral_right - integral_left
+    if total <= eps:
+        return np.ones_like(q)
+
+    sin_theta = np.clip(q / (2.0 * k), 0.0, 1.0)
+    centre = sample_x * sin_theta + sample_z * np.sqrt(1.0 - sin_theta**2)
+    half_span = sample_length * sin_theta / 2.0
+    captured = integrated_intensity(centre + half_span) - integrated_intensity(centre - half_span)
+    # Multifitting treats a sample at exactly zero angle as a shutter at height sample_z.
+    captured = np.where(sin_theta > eps, captured, integral_right - integrated_intensity(sample_z))
+    return np.clip(captured / total, 0.0, 1.0)
 
 
 # ==============================================================================

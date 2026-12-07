@@ -43,11 +43,12 @@ except ImportError:
 
 from calculation import (Material, Interface, build_stack, neutron_reflectivity, xray_reflectivity,
                          PROFILE_NAMES, profile_weights,
-                         critical_q, xray_critical_q, q_grid, mean_reflectivity,
+                         critical_q, xray_critical_q, q_grid, mean_reflectivity, hybrid_period_limit,
                          energy_from_k, k_from_energy, glancing_angle, q_from_angle, H_OVER_M,
-                         xray_wavelength, xray_energy)
-from optimizer import (M_REFERENCE, reference_for_m, hayter_mook_start, GradientDescent, ArrayDescent, optimize,
+                         xray_wavelength, xray_energy, beam_footprint_factor)
+from optimizer import (M_REFERENCE, reference_for_m, hayter_mook_start, GradientDescent, ArrayDescent, StackDescent, optimize,
                        count_groups)
+from roughness_fit import DEFAULT_DRIFT_BOUND, DRIFT_DECIMALS, FIT_START_SIGMA, fit_roughness
 from gui_style import THEMES, colors
 from plots import PlotPanel, MiniPlot, framed, style_plot, DASH, DOT
 from structure_file import (LIBRARY_DIR, load_library, sheet_names, read_layers, periodic_materials,
@@ -70,6 +71,23 @@ CURVE_FILES = (".xy", ".dat", ".txt", ".csv")
 Q_LABEL = "Momentum transfer <i>q</i> (Å<sup>−1</sup>)"           # axis titles of the plots (HTML)
 Z_LABEL = "Depth <i>z</i> (Å) from the top of the first slice<br>(a rough surface starts above the nominal one)"             # measured curves; .xy is what Multifitting writes
 
+FOOTPRINT_PARAMETERS = (
+    ("beam_fwhm", "Beam FWHM (mm)", 0.0, 0.0, 1000.0, 0.005, 4,
+     "Beam height at half maximum in the plane of incidence, measured across the beam. 0 disables footprint."),
+    ("sample_length", "Sample length (mm)", 20.0, 0.0, 10000.0, 1.0, 2,
+     "Length of the illuminated sample along the beam direction on its surface. 0 disables footprint."),
+    ("smoothing", "Profile smoothing", 0.5, 0.0, 1.0, 0.01, 2,
+     "Smoothing of the beam profile as in Multifitting. 0 gives a rectangular profile."),
+    ("wings_width", "Wings width (mm)", 0.25, 0.0, 1000.0, 0.01, 3,
+     "Full width of the rectangular wings of the beam profile."),
+    ("wings_intensity", "Wings intensity", 0.0, 0.0, 1.0, 0.01, 5,
+     "Relative height of the rectangular wings. 0 gives only the main beam profile."),
+    ("sample_x", "Sample X (mm)", 0.0, -1000.0, 1000.0, 0.1, 3,
+     "Sample centre offset along its surface, with the same sign convention as Multifitting."),
+    ("sample_z", "Sample Z (mm)", 0.0, -1000.0, 1000.0, 0.01, 4,
+     "Sample height offset, with the same sign convention as Multifitting."),
+)
+
 
 # ==============================================================================
 # Helpers
@@ -82,11 +100,25 @@ def safe_float(text, default):
         return default
 
 
-def parse_thicknesses(text):
+def parse_value_list(text):
     values = [safe_float(token, None) for token in text.replace(";", " ").split()]
     if values and all(value is not None and np.isfinite(value) for value in values):
         return np.array(values)
     return None
+
+
+def list_clipboard_row(entry, paste, quantity):
+    row = QHBoxLayout()
+    copy_button = QPushButton("Copy")
+    copy_button.setToolTip(f"Copy all {quantity} values in this field")
+    copy_button.clicked.connect(lambda: QApplication.clipboard().setText(entry.text()))
+    row.addWidget(copy_button)
+    paste_button = QPushButton("Paste")
+    paste_button.setToolTip(f"Replace all {quantity} values with the numbers from the clipboard (Å)")
+    paste_button.clicked.connect(paste)
+    row.addWidget(paste_button)
+    row.addStretch(1)
+    return row
 
 
 def qenum(owner, group, name):
@@ -120,8 +152,8 @@ def program_icon():
 def number_entry(lo, hi, step, decimals, width, tip=""):
     """Number entry of the material cards, like the parameter entries: mouse wheel and arrows change it."""
     entry = QDoubleSpinBox()
-    entry.setRange(lo, hi)
     entry.setDecimals(decimals)
+    entry.setRange(lo, hi)
     entry.setSingleStep(step)
     entry.setMaximumWidth(width)
     entry.setToolTip(tip)
@@ -189,7 +221,7 @@ class LayerCard(QFrame):
         outer.setContentsMargins(8, 6, 8, 6)
         outer.setSpacing(4)
 
-        # ---- header: name, potential, mode, remove ----
+        # ---- header: material and remove button ----
         head = QHBoxLayout()
         self.swatch = QLabel("■")
         self.swatch.setStyleSheet(f"color: {color}; font-size: 13pt; background: transparent;")
@@ -198,39 +230,41 @@ class LayerCard(QFrame):
         self.cmb_name = QComboBox()                          # library materials; any other name can be typed
         self.cmb_name.setEditable(True)
         self.cmb_name.setInsertPolicy(qenum(QComboBox, 'InsertPolicy', 'NoInsert'))
+        self.cmb_name.setSizeAdjustPolicy(qenum(QComboBox, 'SizeAdjustPolicy', 'AdjustToMinimumContentsLengthWithIcon'))
         self.cmb_name.setMinimumWidth(90)
         self.cmb_name.setToolTip("Choose a material of the library (fills V and ε), or type any name")
         self.set_library(library or {})
-        head.addWidget(self.cmb_name)
-        head.addWidget(QLabel("V (µeV):"))
-        self.ed_pot = number_entry(-10.0, 10.0, 0.001, 4, 85, "Neutron potential of the material (µeV)")
-        head.addWidget(self.ed_pot)
-        head.addStretch(1)
+        head.addWidget(self.cmb_name, 1)
         self.btn_remove = QPushButton("✕")
         self.btn_remove.setFixedWidth(28)
         self.btn_remove.setToolTip("Remove this material")
         head.addWidget(self.btn_remove)
         outer.addLayout(head)
 
-        # ---- X-ray permittivity: ε = real + i·imag ----
-        eps_row = QHBoxLayout()
-        eps_row.addWidget(QLabel("X-ray  ε ="))
+        # ---- material properties and the common upper-boundary width ----
+        properties = QGridLayout()
+        properties.setColumnStretch(1, 1)
+        self.ed_pot = number_entry(-10.0, 10.0, 0.001, 4, 85, "Neutron potential of the material (µeV)")
         self.ed_eps_re = number_entry(0.5, 1.5, 1e-6, 9, 115,
                                       "Real part of the dielectric permittivity at the X-ray energy in use")
-        eps_row.addWidget(self.ed_eps_re)
-        eps_row.addWidget(QLabel("+ i"))
         self.ed_eps_im = number_entry(0.0, 0.1, 1e-7, 11, 125, "Imaginary part (absorption, > 0)")
-        eps_row.addWidget(self.ed_eps_im)
-        eps_row.addStretch(1)
-        outer.addLayout(eps_row)
-
-        # ---- upper boundary of every layer of this material: width σ and shape (mix of erf, lin, exp) ----
-        rough_row = QHBoxLayout()
-        rough_row.addWidget(QLabel("Upper boundary σ (Å)"))
+        self.lbl_sigma = QLabel("Upper boundary σ (Å)")
         self.ed_sigma = number_entry(0.0, 1000.0, 0.5, 2, 70,
                                      "rms roughness of the upper boundary of every layer of this material (0 = sharp)")
-        rough_row.addWidget(self.ed_sigma)
-        rough_row.addSpacing(6)
+        self.ed_drift = number_entry(-0.5, 0.5, 0.001, DRIFT_DECIMALS, 100,
+                                    "Linear change in % of nominal thickness per period, centered on the stack. "
+                                    "Positive makes layers thicker towards the substrate. A value of 0 disables drift.")
+        for row, (label, entry) in enumerate(((QLabel("V (µeV)"), self.ed_pot),
+                                              (QLabel("X-ray ε (real)"), self.ed_eps_re),
+                                              (QLabel("X-ray ε (imag)"), self.ed_eps_im),
+                                              (self.lbl_sigma, self.ed_sigma),
+                                              (QLabel("Linear drift (%/period)"), self.ed_drift))):
+            properties.addWidget(label, row, 0)
+            properties.addWidget(entry, row, 1)
+        outer.addLayout(properties)
+
+        # ---- upper-boundary profile: mix of erf, lin and exp ----
+        rough_row = QHBoxLayout()
         tips = {"erf": "error-function step: Gaussian roughness, smooth on both sides",
                 "lin": "straight ramp: a uniform mixing zone of width √12·σ",
                 "exp": "exponential step: steep in the middle with long tails"}
@@ -239,26 +273,60 @@ class LayerCard(QFrame):
             rough_row.addWidget(QLabel(name))
             entry = number_entry(0.0, 1.0, 0.1, 2, 58,
                                  f"Weight 0 … 1 of the {tips[name]}. The boundary is the weighted mix of the three "
-                                 f"steps (all with the same σ); the weights are divided by their sum.")
+                                 "steps. The weights are divided by their sum and shared by this material's layers.")
             rough_row.addWidget(entry)
             self.profile_edits.append(entry)
         self.lbl_mix = QLabel("")
         self.lbl_mix.setObjectName("Formula")
-        rough_row.addWidget(self.lbl_mix)
         rough_row.addStretch(1)
         outer.addLayout(rough_row)
+        self.lbl_mix.setWordWrap(True)
+        outer.addWidget(self.lbl_mix)
 
-        # ---- body: thickness law and its entries (left) + graph (right) ----
-        body = QHBoxLayout()
-        left = QVBoxLayout()
+        self.layer_sigma_box = QWidget()
+        sigma_layout = QVBoxLayout(self.layer_sigma_box)
+        sigma_layout.setContentsMargins(0, 0, 0, 0)
+        sigma_heading = QLabel("Upper-boundary σ of each layer (Å), top layer first")
+        sigma_heading.setWordWrap(True)
+        sigma_layout.addWidget(sigma_heading)
+        self.ed_layer_sigmas = QLineEdit()
+        self.ed_layer_sigmas.setMaxLength(1_000_000)
+        self.ed_layer_sigmas.setToolTip("One value per layer with positive thickness, separated by spaces or ';'.")
+        self.ed_layer_sigmas.textEdited.connect(self.read_layer_sigmas)
+        sigma_layout.addWidget(self.ed_layer_sigmas)
+        sigma_layout.addLayout(list_clipboard_row(self.ed_layer_sigmas, self.paste_layer_sigmas, "roughness"))
+        self.lbl_layer_sigmas = QLabel()
+        self.lbl_layer_sigmas.setObjectName("Formula")
+        self.lbl_layer_sigmas.setWordWrap(True)
+        sigma_layout.addWidget(self.lbl_layer_sigmas)
+        outer.addWidget(self.layer_sigma_box)
+
+        # ---- thickness law and its entries, followed by the preview ----
         mode_row = QHBoxLayout()
         mode_row.addWidget(QLabel("Thickness law d(t):"))
         self.cmb_mode = QComboBox()
-        self.cmb_mode.addItems(["Linear", "Polynomial", "User-determined"])
+        self.cmb_mode.addItems(["Linear", "Polynomial", "User-determined", "Stack", "Hybrid"])
         mode_row.addWidget(self.cmb_mode)
         mode_row.addStretch(1)
-        left.addLayout(mode_row)
-        self.pages = QStackedWidget()
+        outer.addLayout(mode_row)
+
+        self.hybrid_controls = QWidget()
+        hybrid_layout = QVBoxLayout(self.hybrid_controls)
+        hybrid_layout.setContentsMargins(0, 0, 0, 0)
+        law_row = QHBoxLayout()
+        law_row.addWidget(QLabel("Continuous law"))
+        self.cmb_hybrid_law = QComboBox()
+        self.cmb_hybrid_law.addItem("Linear", "linear")
+        self.cmb_hybrid_law.addItem("Polynomial", "poly")
+        self.cmb_hybrid_law.currentIndexChanged.connect(self.on_hybrid_law_changed)
+        law_row.addWidget(self.cmb_hybrid_law)
+        law_row.addStretch(1)
+        hybrid_layout.addLayout(law_row)
+        self.lbl_hybrid_sections = QLabel()
+        self.lbl_hybrid_sections.setWordWrap(True)
+        self.lbl_hybrid_sections.setObjectName("Formula")
+        hybrid_layout.addWidget(self.lbl_hybrid_sections)
+        outer.addWidget(self.hybrid_controls)
 
         linear_page = QWidget()
         lg = QGridLayout(linear_page)
@@ -273,8 +341,6 @@ class LayerCard(QFrame):
                          "t: 0 at the substrate, 1 at the top")
         formula.setObjectName("Formula")
         lg.addWidget(formula, 2, 0, 1, 2)
-        lg.setRowStretch(3, 1)
-        self.pages.addWidget(linear_page)
 
         poly_page = QWidget()
         pv = QVBoxLayout(poly_page)
@@ -288,18 +354,18 @@ class LayerCard(QFrame):
         pv.addLayout(row)
         self.lbl_formula = QLabel()
         self.lbl_formula.setObjectName("Formula")
+        self.lbl_formula.setWordWrap(True)
         pv.addWidget(self.lbl_formula)
         grid = QGridLayout()
         self.coef_labels, self.coef_edits = [], []
         for k in range(MAX_DEGREE + 1):
             label, entry = QLabel(f"c{k}:"), number_entry(-1e6, 1e6, 1.0, 6, 110, f"Coefficient of t^{k} (Å)")
-            grid.addWidget(label, k // 2, 2 * (k % 2))
-            grid.addWidget(entry, k // 2, 2 * (k % 2) + 1)
+            grid.addWidget(label, k, 0)
+            grid.addWidget(entry, k, 1)
             self.coef_labels.append(label)
             self.coef_edits.append(entry)
+        grid.setColumnStretch(1, 1)
         pv.addLayout(grid)
-        pv.addStretch(1)
-        self.pages.addWidget(poly_page)
 
         user_page = QWidget()                                # the thickness in every period, e.g. from a file
         uv = QVBoxLayout(user_page)
@@ -312,17 +378,7 @@ class LayerCard(QFrame):
         self.ed_user.setToolTip("Values separated by spaces or ';'. With N equal to their number they are used as they are, "
                                 "for another N they are interpolated.")
         uv.addWidget(self.ed_user)
-        clipboard_row = QHBoxLayout()
-        copy_button = QPushButton("Copy")
-        copy_button.setToolTip("Copy all thickness values in this field")
-        copy_button.clicked.connect(self.copy_thicknesses)
-        clipboard_row.addWidget(copy_button)
-        paste_button = QPushButton("Paste")
-        paste_button.setToolTip("Replace all thickness values with the numbers from the clipboard (Å)")
-        paste_button.clicked.connect(self.paste_thicknesses)
-        clipboard_row.addWidget(paste_button)
-        clipboard_row.addStretch(1)
-        uv.addLayout(clipboard_row)
+        uv.addLayout(list_clipboard_row(self.ed_user, self.paste_thicknesses, "thickness"))
         self.user_drop = DropZone("Drop an .xlsx with this material's thicknesses (nm)")
         self.user_drop.setMinimumHeight(40)
         self.user_drop.file_dropped.connect(lambda path: self.file_dropped.emit(self, path))
@@ -331,21 +387,20 @@ class LayerCard(QFrame):
         self.lbl_user.setObjectName("Formula")
         self.lbl_user.setWordWrap(True)
         uv.addWidget(self.lbl_user)
-        uv.addStretch(1)
-        self.pages.addWidget(user_page)
-        left.addWidget(self.pages, 1)
-        body.addLayout(left, 1)
+        self.thickness_pages = (linear_page, poly_page, user_page, self.build_stack_page())
+        for page in self.thickness_pages:
+            outer.addWidget(page)
 
         self.plot = MiniPlot()                               # thickness in every period
-        body.addWidget(framed(self.plot))
-        outer.addLayout(body)
+        outer.addWidget(framed(self.plot))
 
         self.lbl_warn = QLabel("")
+        self.lbl_warn.setWordWrap(True)
         self.lbl_warn.setStyleSheet(f"color: {colors['warning']}; font-weight: bold; background: transparent;")
         outer.addWidget(self.lbl_warn)
 
         # ---- connections ----
-        for entry in [self.ed_pot, self.ed_eps_re, self.ed_eps_im, self.ed_sigma,
+        for entry in [self.ed_pot, self.ed_eps_re, self.ed_eps_im, self.ed_sigma, self.ed_drift,
                       self.ed_start, self.ed_end] + self.profile_edits + self.coef_edits:
             entry.valueChanged.connect(self.read_entries)
         self.ed_user.textChanged.connect(self.read_user_thicknesses)
@@ -356,6 +411,132 @@ class LayerCard(QFrame):
         self.btn_remove.clicked.connect(lambda: self.remove_requested.emit(self))
 
         self.show_material()
+
+    def build_stack_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        hint = QLabel("Top group first. The last group uses the remaining periods.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.stack_table = QTableWidget(0, 3)
+        self.stack_table.setHorizontalHeaderLabels(["Layers", "d (Å)", "Total (Å)"])
+        self.stack_table.setToolTip("d is the thickness of each layer. Total is Layers × d. "
+                                    "Either thickness can be edited. Zero thickness omits these layers.")
+        self.stack_table.horizontalHeader().setSectionResizeMode(qenum(QHeaderView, 'ResizeMode', 'Stretch'))
+        self.stack_table.verticalHeader().hide()
+        self.stack_table.setSelectionMode(qenum(QAbstractItemView, 'SelectionMode', 'SingleSelection'))
+        self.stack_table.setSelectionBehavior(qenum(QAbstractItemView, 'SelectionBehavior', 'SelectRows'))
+        off = qenum(Qt, 'ScrollBarPolicy', 'ScrollBarAlwaysOff')
+        self.stack_table.setHorizontalScrollBarPolicy(off)
+        self.stack_table.setVerticalScrollBarPolicy(off)
+        self.stack_table.itemChanged.connect(self.read_stack_item)
+        layout.addWidget(self.stack_table)
+
+        buttons = QHBoxLayout()
+        self.btn_add_stack = QPushButton("+ Stack")
+        self.btn_add_stack.setToolTip("Split a group into two, keeping the current thicknesses")
+        self.btn_add_stack.clicked.connect(self.add_stack_group)
+        self.btn_remove_stack = QPushButton("− Stack")
+        self.btn_remove_stack.setToolTip("Merge the selected group's periods into a neighbouring group")
+        self.btn_remove_stack.clicked.connect(self.remove_stack_group)
+        buttons.addWidget(self.btn_add_stack)
+        buttons.addWidget(self.btn_remove_stack)
+        layout.addLayout(buttons)
+        self.lbl_stack = QLabel()
+        self.lbl_stack.setObjectName("Formula")
+        self.lbl_stack.setWordWrap(True)
+        layout.addWidget(self.lbl_stack)
+        return page
+
+    def show_stack_groups(self, selected_row=None):
+        groups = self.material.stack_groups(self.n_repeats)
+        periods = self.material.stack_period_count(self.n_repeats)
+        table = self.stack_table
+        if selected_row is None:
+            selected_row = table.currentRow()
+        blocked = table.blockSignals(True)
+        table.setRowCount(len(groups))
+        editable = qenum(Qt, 'ItemFlag', 'ItemIsEditable')
+        for row, (count, width) in enumerate(groups):
+            for col, value in enumerate((str(count), f"{width:.12g}", f"{count * width:.12g}")):
+                item = table.item(row, col)
+                if item is None:
+                    item = QTableWidgetItem()
+                    table.setItem(row, col, item)
+                item.setText(value)
+                remaining = col == 0 and row == len(groups) - 1
+                item.setFlags(item.flags() & ~editable if remaining else item.flags() | editable)
+                item.setToolTip("Remaining layers after the preceding groups" if remaining else "")
+        table.setFixedHeight(table.horizontalHeader().sizeHint().height() + table.verticalHeader().length()
+                             + 2 * table.frameWidth())
+        if groups:
+            table.selectRow(min(max(0, selected_row), len(groups) - 1))
+        table.blockSignals(blocked)
+        self.btn_add_stack.setEnabled(len(groups) < periods)
+        self.btn_remove_stack.setEnabled(len(groups) > 1)
+        total = sum(count * width for count, width in groups)
+        self.lbl_stack.setText(f"{len(groups)} groups · {periods} periods · {total:.8g} Å total")
+
+    def apply_stack_groups(self, groups, row):
+        if not np.isfinite(sum(count * width for count, width in groups)):
+            self.show_stack_groups(row)
+            self.lbl_stack.setText("The total thickness is too large.")
+            return
+        self.material.set_stack_groups(groups)
+        self.show_stack_groups(row)
+        self.draw_graph()
+        self.changed.emit()
+
+    def read_stack_item(self, item):
+        groups = self.material.stack_groups(self.n_repeats)
+        row, column = item.row(), item.column()
+        if not 0 <= row < len(groups):
+            return
+        count, width = groups[row]
+        value = safe_float(item.text(), np.nan)
+        problem = None
+        if column == 0:
+            remaining, last_width = groups[-1]
+            maximum = count + remaining - 1
+            if row == len(groups) - 1 or not (1 <= value <= maximum and value.is_integer()):
+                problem = f"Enter a whole number from 1 to {maximum} in an editable layer count."
+            else:
+                groups[row] = (int(value), width)
+                groups[-1] = (remaining + count - int(value), last_width)
+        elif np.isfinite(value) and value >= 0:
+            groups[row] = (count, value / count if column == 2 else value)
+        else:
+            problem = "Enter a finite, non-negative thickness in Å."
+        if problem:
+            self.show_stack_groups(row)
+            self.lbl_stack.setText(problem)
+        else:
+            self.apply_stack_groups(groups, row)
+
+    def add_stack_group(self):
+        groups = self.material.stack_groups(self.n_repeats)
+        row = self.stack_table.currentRow()
+        if row < 0 or groups[row][0] < 2:
+            row = next((i for i in reversed(range(len(groups))) if groups[i][0] > 1), -1)
+        if row < 0:
+            return
+        count, width = groups[row]
+        first = count // 2
+        groups[row:row + 1] = [(first, width), (count - first, width)]
+        self.apply_stack_groups(groups, row + 1)
+
+    def remove_stack_group(self):
+        groups = self.material.stack_groups(self.n_repeats)
+        if len(groups) <= 1:
+            return
+        row = max(0, self.stack_table.currentRow())
+        count, _ = groups.pop(row)
+        neighbour = min(row, len(groups) - 1)
+        other_count, width = groups[neighbour]
+        groups[neighbour] = (other_count + count, width)
+        self.apply_stack_groups(groups, neighbour)
 
     def set_color(self, color):
         """New line color (after a theme change) and redraw."""
@@ -393,6 +574,7 @@ class LayerCard(QFrame):
         mat.potential = self.ed_pot.value()
         mat.epsilon = complex(self.ed_eps_re.value(), self.ed_eps_im.value())
         mat.sigma = self.ed_sigma.value()
+        mat.thickness_drift = self.ed_drift.value()
         for k, entry in enumerate(self.profile_edits):
             mat.profile[k] = entry.value()
         self.lbl_mix.setText("= " + mix_text(mat.profile))
@@ -406,37 +588,93 @@ class LayerCard(QFrame):
     def read_user_thicknesses(self, text):
         if self._showing:
             return
-        values = parse_thicknesses(text)
+        values = parse_value_list(text)
         if values is not None:
             self.material.user = values
             self.draw_graph()
             self.changed.emit()
 
-    def copy_thicknesses(self):
-        QApplication.clipboard().setText(self.ed_user.text())
-
     def paste_thicknesses(self):
         text = " ".join(QApplication.clipboard().text().split())
         if len(text) > self.ed_user.maxLength():
             self.lbl_user.setText("The clipboard contents are too long for this field.")
-        elif parse_thicknesses(text) is None:
+        elif parse_value_list(text) is None:
             self.lbl_user.setText("The clipboard must contain a list of thicknesses in Å.")
         elif text == self.ed_user.text():
             self.draw_graph()
         else:
             self.ed_user.setText(text)
 
+    def read_layer_sigmas(self, text):
+        mat = self.material
+        present = mat.thicknesses(self.n_repeats) > 0
+        count = int(present.sum())
+        values = parse_value_list(text)
+        if values is None or values.size != count or np.any((values < 0) | (values > 1000)):
+            self.lbl_layer_sigmas.setText(f"Enter {count} roughness values from 0 to 1000 Å.")
+            return False
+        widths = mat.roughnesses(self.n_repeats)
+        widths[present] = values
+        mat.set_layer_sigmas(widths)
+        self.lbl_layer_sigmas.setText(f"{count} values")
+        self.changed.emit()
+        return True
+
+    def paste_layer_sigmas(self):
+        text = " ".join(QApplication.clipboard().text().split())
+        if len(text) > self.ed_layer_sigmas.maxLength():
+            self.lbl_layer_sigmas.setText("The clipboard contents are too long for this field.")
+        elif self.read_layer_sigmas(text):
+            self.ed_layer_sigmas.setText(text)
+
+    def show_layer_sigmas(self, thicknesses):
+        mat = self.material
+        self.lbl_sigma.setVisible(not mat.individual_sigma)
+        self.ed_sigma.setVisible(not mat.individual_sigma)
+        self.layer_sigma_box.setVisible(mat.individual_sigma)
+        if mat.individual_sigma:
+            widths = mat.roughnesses(self.n_repeats)[thicknesses > 0]
+            self.ed_layer_sigmas.setText(" ".join(str(float(width)).removesuffix(".0") for width in widths))
+            self.ed_layer_sigmas.setCursorPosition(0)
+            self.ed_layer_sigmas.setEnabled(bool(widths.size))
+            self.lbl_layer_sigmas.setText(f"{widths.size} values" if widths.size else "No layers with positive thickness.")
+
     def on_mode_changed(self, index):
         if self._showing:
             return
         if index == 1:
-            self.material.switch_to_poly()        # polynomial starts from the current thicknesses
+            self.material.switch_to_poly(self.n_repeats)
         elif index == 2:
             self.material.switch_to_user(self.n_repeats)   # keeps a loaded array, else the current thicknesses
+        elif index == 3:
+            self.material.switch_to_stack(self.n_repeats)
+        elif index == 4:
+            self.material.switch_to_hybrid()
         else:
             self.material.mode = "linear"
         self.show_material()
         self.changed.emit()
+
+    def on_hybrid_law_changed(self, _):
+        if self._showing:
+            return
+        mat = self.material
+        mat.hybrid_law = self.cmb_hybrid_law.currentData()
+        if mat.hybrid_law == "poly" and not np.any(mat.poly):
+            mat.poly[:2] = mat.linear[0], mat.linear[1] - mat.linear[0]
+        self.show_material()
+        self.changed.emit()
+
+    def show_hybrid_sections(self):
+        mat = self.material
+        count = mat.stack_period_count(self.n_repeats)
+        self.thickness_pages[0].setVisible(mat.hybrid_law == "linear")
+        self.thickness_pages[1].setVisible(mat.hybrid_law == "poly")
+        self.thickness_pages[2].hide()
+        self.thickness_pages[3].setVisible(count > 0)
+        self.lbl_hybrid_sections.setText(f"Stack: {count} periods · Continuous: {self.n_repeats - count} periods")
+        if count:
+            self.show_stack_groups()
 
     def on_degree_changed(self, degree):
         if self._showing:
@@ -455,14 +693,23 @@ class LayerCard(QFrame):
         self.ed_eps_re.setValue(mat.epsilon.real)
         self.ed_eps_im.setValue(mat.epsilon.imag)
         self.ed_sigma.setValue(mat.sigma)
+        self.ed_drift.setValue(mat.thickness_drift)
         for weight, entry in zip(mat.profile, self.profile_edits):
             entry.setValue(weight)
         self.lbl_mix.setText("= " + mix_text(mat.profile))
         self.ed_start.setValue(mat.linear[0])
         self.ed_end.setValue(mat.linear[1])
-        page = {"linear": 0, "poly": 1, "user": 2}[mat.mode]
+        page = {"linear": 0, "poly": 1, "user": 2, "stack": 3, "hybrid": 4}[mat.mode]
         self.cmb_mode.setCurrentIndex(page)
-        self.pages.setCurrentIndex(page)
+        self.hybrid_controls.setVisible(mat.mode == "hybrid")
+        if mat.mode == "hybrid":
+            self.cmb_hybrid_law.setCurrentIndex(self.cmb_hybrid_law.findData(mat.hybrid_law))
+            self.show_hybrid_sections()
+        else:
+            for index, widget in enumerate(self.thickness_pages):
+                widget.setVisible(index == page)
+            if mat.mode == "stack":
+                self.show_stack_groups()
         self.ed_user.setText(" ".join(f"{d:g}" for d in mat.user))
         self.spin_deg.setValue(degree)
         for k, (label, entry) in enumerate(zip(self.coef_labels, self.coef_edits)):
@@ -475,10 +722,11 @@ class LayerCard(QFrame):
         self.draw_graph()
 
     def draw_graph(self):
-        """The thickness array used in the stack: this material's thickness in every period, top period first."""
+        """Preview the nominal thicknesses of this material, top period first."""
         N = max(self.n_repeats, 1)
         period = np.arange(1, N + 1)
         d = self.material.thicknesses(N)
+        self.show_layer_sigmas(d)
 
         n_user = self.material.user.size
         if self.material.mode == "user":
@@ -492,7 +740,12 @@ class LayerCard(QFrame):
         title = f"{self.material.name or '—'}: {d.min():.1f} … {d.max():.1f} Å"
         if missing:
             title += f"  ({missing} × 0)"
-        self.plot.draw(period, d, self.color, title)
+        split = None
+        if self.material.mode == "hybrid":
+            count = self.material.stack_period_count(N)
+            if 0 < count < N:
+                split = (N - count if self.material.hybrid_substrate else count) + 0.5
+        self.plot.draw(period, d, self.color, title, steps=self.material.mode == "stack", split=split)
 
 
 # ==============================================================================
@@ -508,6 +761,14 @@ PARAMETERS = [
     ("eps_vac_im",     "ε_vac imag",                 0.0,            0.0,     0.1,      1e-7,    10,  "structure", "X-ray permittivity of the medium above the mirror (imaginary part)"),
     ("eps_sub_im",     "ε_sub imag",                 EPS_SIO2.imag,  0.0,     0.1,      1e-7,    10,  "structure", "X-ray permittivity of the substrate (imaginary part)"),
     ("N",              "Repetitions N",              30,             1,       20000,    1,       0,   "structure", "How many times the unit cell (all materials) is repeated"),
+    ("hybrid_split",    "Boundary by",               ("Period count", "Period thickness"), None, None, None, None, "hybrid",
+     "Use a fixed count, or find the contiguous section from the selected side where the reference period thickness D is at most the threshold."),
+    ("hybrid_side",     "Stack side",                ("Substrate", "Surface"), None, None, None, None, "hybrid",
+     "Start the stack section at this end of the structure."),
+    ("hybrid_count",    "Stack periods",             15,             0,       20000,    1,       0,   "hybrid",
+     "Number of periods in the stack section, limited by Repetitions N."),
+    ("hybrid_threshold","D threshold (Å)",           150.0,          0.0,     200000.0, 1.0,     2,   "hybrid",
+     "D is the sum of all layer thicknesses in a period in the reference profiles, before applying the hybrid stacks."),
 
     ("sigma_sub",      "Substrate σ (Å)",            3.0,            0.0,     1000.0,   0.5,     2,   "interface", "rms roughness of the substrate surface (boundary between the last layer and the substrate); 0 = sharp"),
     ("sub_erf",        "Substrate erf",              1.0,            0.0,     1.0,      0.1,     2,   "interface", "Weight 0 … 1 of the error-function step in the substrate boundary"),
@@ -520,9 +781,9 @@ PARAMETERS = [
     ("slice_d",        "Slice thickness d (Å)",      2.0,            0.05,    100.0,    0.5,     2,   "interface", "The smooth transitions are cut into slices of at most d. Equal slices act as a grating with a false peak at q = 2π/d, so the largest d accepted is π/(4·q max) of the plots (the peak then lies beyond 8·q max)"),
     ("chaos",          "Chaos 0…1",                  0.0,            0.0,     1.0,      0.05,    2,   "interface", "Every boundary gets its own width σ·(1 + chaos·u), u random in [−1, 1]"),
     ("seed",           "Random seed",                1,              0,       999999,   1,       0,   "interface", "Same seed = same random structure (reproducible curves); change it for another realization"),
-    ("thick_error",    "Thickness error (%)",        0.0,            0.0,     50.0,     0.5,     2,   "interface", "Random error of every layer thickness, in % of that thickness: d → d·(1 + e). Applied to the ideal stack first, then the roughness"),
-    ("error_shape",    "Error distribution",         ("Gaussian (σ = error)", "uniform (± error)"), None, None, None, None, "interface", "Gaussian: e has the standard deviation 'error'. Uniform: e lies evenly between −error and +error (standard deviation error/√3)"),
-    ("realizations",   "Random structures",          1,              1,       500,      1,       0,   "interface", "With thickness errors or chaos: calculate this many random structures (seeds seed, seed+1, …). The plots show their mean R and the 16–84 % band, the title ⟨R⟩ as mean ± standard deviation"),
+    ("thick_error",    "poisson noize (%)",          0.0,            0.0,     5.0,      0.5,     2,   "interface", "Independent random thickness deviations for each coating layer, in % of its nominal thickness. The distribution is selected below. The deviation is added to the linear drift before roughness is applied."),
+    ("error_shape",    "Noise distribution",         ("Gaussian (σ = noise)", "uniform (± noise)"), None, None, None, None, "interface", "Gaussian: the noise level gives the standard deviation. Uniform: deviations are between ± the noise level, with standard deviation noise/√3."),
+    ("realizations",   "Random structures",          1,              1,       500,      1,       0,   "interface", "With thickness noise or chaos: calculate this many random structures (seeds seed, seed+1, …). The plots show their mean R and the 16–84 % band, the title ⟨R⟩ as mean ± standard deviation"),
 
     ("file_order",     "First row of the sheet is",  ("top (ambient side)", "bottom (substrate side)"), None, None, None, None, "file", "Order of the rows in the structure file"),
     ("file_sigma",     "σ upper of loaded layers (Å)", 3.0,          0.0,     1000.0,   0.5,     2,   "file",      "Roughness given to every layer read from the file (each card can be changed afterwards)"),
@@ -548,8 +809,8 @@ PARAMETERS = [
     ("neutron_unit",   "Neutron file: column 1 is",  ("θ (°)", "2θ (°)", "q (Å⁻¹)", "q (nm⁻¹)"), None, None, None, None, "data", "Meaning of the first column; θ and 2θ are turned into q with the neutron k"),
     ("xray_factor",    "X-ray points × factor",      1.0,            1e-9,    1e9,      0.1,     4,   "data",      "The measured intensities are multiplied by this (after the normalization)"),
     ("neutron_factor", "Neutron points × factor",    1.0,            1e-9,    1e9,      0.1,     4,   "data",      "The measured intensities are multiplied by this (after the normalization)"),
-    ("xray_background",    "X-ray background",       0.0,            0.0,     1.0,      1e-6,    10,  "data",      "Added to the calculated X-ray R in the plot only, as Multifitting's 'Background': the detector cannot see less than about one count. ⟨R⟩ and the optimizer use R without it"),
-    ("neutron_background", "Neutron background",     0.0,            0.0,     1.0,      1e-6,    10,  "data",      "Added to the calculated neutron R in the plot only (as Multifitting's 'Background'). ⟨R⟩ and the optimizer use R without it"),
+    ("xray_background",    "X-ray background",       0.0,            0.0,     1.0,      1e-6,    10,  "data",      "Added to the calculated X-ray R in plots and measured-curve fits"),
+    ("neutron_background", "Neutron background",     0.0,            0.0,     1.0,      1e-6,    10,  "data",      "Added to the calculated neutron R in plots and measured-curve fits. ⟨R⟩ and the thickness search exclude it"),
     ("data_norm",      "Normalize measured",         ("max = 1", "as it is"), None, None, None, None, "data", "max = 1: counts are divided by their maximum, so they compare with R; as it is: the numbers of the file"),
 
     ("m",              "m",                          2.0,            1.01,    10.0,     0.1,     2,   "target",    "High reflectivity is wanted for 0 < q ≤ m·q_c"),
@@ -557,13 +818,16 @@ PARAMETERS = [
 
     ("N_start",        "N start",                    50,             2,       20000,    1,       0,   "search",    "First N tried (filled from the reference table)"),
     ("N_max",          "N max",                      150,            2,       20000,    1,       0,   "search",    "Largest N allowed (filled from the reference table)"),
-    ("opt_params",     "Optimize",                   ("thickness of every layer", "polynomial coefficients"), None, None, None, None, "search",
+    ("opt_params",     "Optimize",                   ("thickness of every layer", "polynomial coefficients", StackDescent.name), None, None, None, None, "search",
      "thickness of every layer: every element of each material's thickness array (user-determined mode) moves on its own, "
      "with the exact gradient from one extra pass of the recursion (roughness by the factor method). "
-     "polynomial coefficients: few parameters d(t) = c0 + c1·t + …, gradient by finite differences"),
+     "polynomial coefficients: few parameters d(t) = c0 + c1·t + …, gradient by finite differences. "
+     "thickness per stack: increase the number of stacks at each N and fit one layer thickness per material and stack"),
+    ("max_stacks",     "Max stacks / N",             8,              1,       100,      1,       0,   "search",
+     "Only for 'thickness per stack'. The search starts with one stack at each N and shares the iteration budget across stack counts."),
     ("opt_order",      "Layer order",                ("thinner toward the substrate", "free"), None, None, None, None, "search",
-     "Only for 'thickness of every layer'. thinner toward the substrate: after every step each material's thicknesses "
-     "are sorted — thinnest next to the substrate, thickest at the top (supermirror order). free: every layer keeps its place"),
+     "In the layer search, sort thicknesses within each material. In the stack search, sort complete stacks by the "
+     "sum of the material thicknesses in one period. The thinnest goes next to the substrate. Choose free to keep the order."),
     ("group_handicap", "Group handicap (%)",         5.0,            0.0,     50.0,     0.5,     1,   "search",
      "Only for 'thickness of every layer'. The target and final result use a grouped copy of the working thicknesses. "
      "For each material the grouping starts from the top: "
@@ -576,7 +840,7 @@ PARAMETERS = [
     ("d_min",          "Min layer d (Å)",            10.0,           0.0,     100.0,    1.0,     1,   "search",    "Layers thinner than this are penalized"),
 
     ("penalty_weight", "Thin-layer penalty weight",  10.0,           0.0,     1000.0,   1.0,     2,   "advanced",  "Weight of the d < d_min penalty in the loss"),
-    ("h",              "Gradient probe h (Å)",       0.02,           1e-4,    5.0,      0.01,    4,   "advanced",  "Coefficient change used to measure the gradient"),
+    ("h",              "Gradient probe h (Å)",       0.02,           1e-4,    5.0,      0.01,    4,   "advanced",  "Finite-difference probe for coefficients and stack widths when using slices"),
     ("step_decay",     "Step decay (iterations)",    100,            1,       1000000,  10,      0,   "advanced",  "step = step₀ / (1 + iteration / decay)"),
     ("beta1",          "Adam β1",                    0.9,            0.0,     0.9999,   0.01,    4,   "advanced",  "Memory of the gradient (momentum)"),
     ("beta2",          "Adam β2",                    0.999,          0.0,     0.99999,  0.001,   5,   "advanced",  "Memory of the squared gradient (step normalization)"),
@@ -589,6 +853,7 @@ PARAMETERS = [
 
 GROUP_TITLES = {
     "structure": "Multilayer",
+    "hybrid":    "Hybrid boundary",
     "interface": "Interfaces & random errors",
     "file":      "Structure file (.xlsx)",
     "beam":      "Neutron beam",
@@ -600,6 +865,7 @@ GROUP_TITLES = {
     "advanced":  "Advanced optimizer settings",
 }
 GROUP_NOTES = {                                             # shown as the tooltip of the group
+    "hybrid":   "The boundary is shared by all material cards in Hybrid mode.",
     "interface": "σ and shape of each boundary belong to the medium below it: set them on the material cards; "
                  "the substrate's are here.",
     "file":      "Column A = material, column B = thickness in nm.",
@@ -719,6 +985,10 @@ class MultilayerApp(QMainWindow):
 
         # ---- connections of the parameter entries (special handlers first, then the redraw) ----
         self.params["N"].valueChanged.connect(self.on_repeats_changed)
+        for key in ("hybrid_split", "hybrid_side", "hybrid_count", "hybrid_threshold"):
+            widget = self.params[key]
+            changed = widget.currentIndexChanged if isinstance(widget, QComboBox) else widget.valueChanged
+            changed.connect(self.on_structure_changed)
         self.params["m"].valueChanged.connect(self.on_m_changed)
         self.params["energy"].valueChanged.connect(self.on_energy_changed)
         self.params["k"].valueChanged.connect(self.on_k_changed)
@@ -806,7 +1076,15 @@ class MultilayerApp(QMainWindow):
         self.lbl_slices.setWordWrap(True)
         self.add_full_row(grid, self.lbl_slices)
         layout.addWidget(box)
-        layout.addWidget(self.build_materials_box(), 1)
+        self.hybrid_box, grid = self.build_group("hybrid")
+        self.lbl_hybrid_boundary = QLabel()
+        self.lbl_hybrid_boundary.setWordWrap(True)
+        self.lbl_hybrid_boundary.setObjectName("Formula")
+        self.add_full_row(grid, self.lbl_hybrid_boundary)
+        layout.addWidget(self.hybrid_box)
+        self.hybrid_box.hide()
+        layout.addWidget(self.build_materials_box())
+        layout.addStretch(1)
         return page
 
     def build_file_tab(self):
@@ -872,6 +1150,7 @@ class MultilayerApp(QMainWindow):
         self.lbl_xray.setWordWrap(True)
         self.add_full_row(grid, self.lbl_xray)
         layout.addWidget(box)
+        layout.addWidget(self.build_footprint_group())
         box, _ = self.build_group("plot")
         layout.addWidget(box)
         box, grid = self.build_group("data")
@@ -908,9 +1187,82 @@ class MultilayerApp(QMainWindow):
         layout.addStretch(1)
         return page
 
+    def build_footprint_group(self):
+        box = QGroupBox("Beam footprint")
+        box.setToolTip("The intercepted beam fraction scales the plotted reflectivity and measured-curve fits. "
+                       "The supermirror target uses reflectivity of the coating itself.")
+        grid = QGridLayout(box)
+        grid.setColumnStretch(0, 1)
+        beams = ("xray", "neutron")
+        for column, title in enumerate(("X-rays", "Neutrons"), start=1):
+            grid.addWidget(QLabel(title), 0, column)
+        for row, (key, title, start, lo, hi, step, decimals, tip) in enumerate(FOOTPRINT_PARAMETERS, start=1):
+            label = QLabel(title)
+            label.setWordWrap(True)
+            label.setToolTip(tip)
+            grid.addWidget(label, row, 0)
+            for column, beam in enumerate(beams, start=1):
+                entry = number_entry(lo, hi, step, decimals, 100, tip)
+                entry.setValue(start)
+                entry.valueChanged.connect(self.schedule_update)
+                grid.addWidget(entry, row, column)
+                self.params[f"{beam}_footprint_{key}"] = entry
+        return box
+
     def build_optimizer_tab(self):
         page = QWidget()
         layout = QVBoxLayout(page)
+
+        fit_box = QGroupBox("Fit measured reflectivity")
+        fit_grid = QGridLayout(fit_box)
+        self.fit_beam = QComboBox()
+        self.fit_beam.addItem("Neutrons", "neutron")
+        self.fit_beam.addItem("X-rays", "xray")
+        fit_grid.addWidget(QLabel("Measured curve"), 0, 0)
+        fit_grid.addWidget(self.fit_beam, 0, 1)
+        self.fit_scale = QComboBox()
+        self.fit_scale.addItem("Log₁₀(R)", True)
+        self.fit_scale.addItem("Linear R", False)
+        self.fit_scale.setToolTip("Logarithmic fits use positive measured reflectivities. Linear fits include zero.")
+        fit_grid.addWidget(QLabel("Error scale"), 1, 0)
+        fit_grid.addWidget(self.fit_scale, 1, 1)
+        self.fit_sigma_mode = QComboBox()
+        self.fit_sigma_mode.addItem("Shared across layers", False)
+        self.fit_sigma_mode.addItem("Individual by layer", True)
+        self.fit_sigma_mode.setToolTip("Fit one σ for all coating layers, or one per layer. The substrate has its own σ.")
+        self.fit_sigma_mode.currentIndexChanged.connect(self.on_fit_sigma_mode_changed)
+        fit_grid.addWidget(QLabel("Layer σ"), 2, 0)
+        fit_grid.addWidget(self.fit_sigma_mode, 2, 1)
+        self.fit_parameters = QComboBox()
+        self.fit_parameters.addItem("Roughness", (True, "fixed"))
+        self.fit_parameters.addItem("Shared drift only", (False, "shared"))
+        self.fit_parameters.addItem("Drift by material only", (False, "individual"))
+        self.fit_parameters.addItem("Roughness + shared drift", (True, "shared"))
+        self.fit_parameters.addItem("Roughness + drift by material", (True, "individual"))
+        self.fit_parameters.setSizeAdjustPolicy(qenum(QComboBox, 'SizeAdjustPolicy', 'AdjustToMinimumContentsLengthWithIcon'))
+        self.fit_parameters.setToolTip("Fit one linear drift for all coating materials or one drift per material. "
+                                       "Without drift fitting, the values in the material cards are used.")
+        fit_grid.addWidget(QLabel("Parameters"), 3, 0)
+        fit_grid.addWidget(self.fit_parameters, 3, 1)
+        self.fit_drift_bound = number_entry(10**-DRIFT_DECIMALS, 0.5, 0.01, DRIFT_DECIMALS, 100,
+                                           "Search both signs of the linear drift within this limit.")
+        self.fit_drift_bound.setValue(DEFAULT_DRIFT_BOUND)
+        fit_grid.addWidget(QLabel("Drift bound (%/period)"), 4, 0)
+        fit_grid.addWidget(self.fit_drift_bound, 4, 1)
+        self.fit_parameters.currentIndexChanged.connect(self.update_fit_controls)
+        self.update_fit_controls()
+        self.fit_budget = QSpinBox()
+        self.fit_budget.setRange(1, 10000)
+        self.fit_budget.setValue(600)
+        fit_grid.addWidget(QLabel("Max evaluations"), 5, 0)
+        fit_grid.addWidget(self.fit_budget, 5, 1)
+        fit_button = QPushButton("Fit reflectivity")
+        fit_button.setToolTip(f"Roughness fits start at σ = {FIT_START_SIGMA:g} Å and a pure erf profile. "
+                              "Drift fits start at zero. Nominal layer thicknesses are held fixed.")
+        fit_button.clicked.connect(self.start_roughness_fit)
+        fit_grid.addWidget(fit_button, 6, 0, 1, 2)
+        layout.addWidget(fit_box)
+
         box, grid = self.build_group("target")
         self.lbl_reference = QLabel("")
         self.lbl_reference.setObjectName("Formula")
@@ -961,17 +1313,12 @@ class MultilayerApp(QMainWindow):
     def build_materials_box(self):
         box = QGroupBox("Materials of the period")
         layout = QVBoxLayout(box)
-        scroll = QScrollArea()
-        scroll.setMinimumHeight(220)                        # keep the card editor usable inside the tab scroll area
-        scroll.setWidgetResizable(True)
         container = QWidget()
         container.setObjectName("CardsContainer")
         self.cards_layout = QVBoxLayout(container)
         self.cards_layout.setContentsMargins(2, 2, 2, 2)
         self.cards_layout.setSpacing(6)
-        self.cards_layout.addStretch(1)
-        scroll.setWidget(container)
-        layout.addWidget(scroll)
+        layout.addWidget(container)
         buttons = QHBoxLayout()
         btn_add = QPushButton("+ Add")
         btn_add.setToolTip("Add a material")
@@ -986,15 +1333,16 @@ class MultilayerApp(QMainWindow):
 
     # ------------------------------------------------------------------ materials
     def add_material(self, material):
+        material.individual_sigma = self.fit_sigma_mode.currentData()
         card = LayerCard(material, self.v("N"), colors["layers"][len(self.cards) % len(colors["layers"])],
                          self.library)
-        card.changed.connect(self.schedule_update)
+        card.changed.connect(self.on_structure_changed)
         card.remove_requested.connect(self.remove_card)
         card.file_dropped.connect(self.load_card_file)
-        self.cards_layout.insertWidget(self.cards_layout.count() - 1, card)
+        self.cards_layout.addWidget(card)
         self.materials.append(material)
         self.cards.append(card)
-        self.schedule_update()
+        self.on_structure_changed()
 
     def remove_card(self, card):
         self.materials.remove(card.material)
@@ -1002,7 +1350,7 @@ class MultilayerApp(QMainWindow):
         self.cards_layout.removeWidget(card)
         card.setParent(None)
         card.deleteLater()
-        self.schedule_update()
+        self.on_structure_changed()
 
     def replace_structure(self, materials, N):
         """Remove all material cards and show the given materials instead, with N repeats."""
@@ -1127,9 +1475,44 @@ class MultilayerApp(QMainWindow):
             event.acceptProposedAction()
             self.open_structure_file(path)
 
+    def update_hybrid_boundary(self):
+        hybrid = [card for card in self.cards if card.material.mode == "hybrid"]
+        self.hybrid_box.setVisible(bool(hybrid))
+        if not hybrid:
+            return
+
+        N = self.v("N")
+        substrate_side = self.v("hybrid_side") == "Substrate"
+        use_threshold = self.v("hybrid_split") == "Period thickness"
+        self.params["hybrid_count"].setEnabled(not use_threshold)
+        self.params["hybrid_threshold"].setEnabled(use_threshold)
+        if use_threshold:
+            count, reentry = hybrid_period_limit(self.materials, N, self.v("hybrid_threshold"), substrate_side)
+        else:
+            count, reentry = min(self.v("hybrid_count"), N), False
+        side = "substrate" if substrate_side else "surface"
+        summary = f"Stack: {count} of {N} periods from the {side}."
+        if reentry:
+            summary += " The stack section must touch the selected side."
+        self.lbl_hybrid_boundary.setText(summary)
+        for card in hybrid:
+            mat = card.material
+            if (mat.hybrid_repeats, mat.hybrid_periods, mat.hybrid_substrate) != (N, count, substrate_side):
+                mat.set_hybrid_boundary(N, count, substrate_side)
+                card.show_hybrid_sections()
+                card.draw_graph()
+
+    def on_structure_changed(self, *_):
+        self.update_hybrid_boundary()
+        self.schedule_update()
+
     def on_repeats_changed(self, N):
         for card in self.cards:
             card.n_repeats = N
+        self.update_hybrid_boundary()
+        for card in self.cards:
+            if card.material.mode == "stack":
+                card.show_stack_groups()
             card.draw_graph()
 
     def show_structure(self, N):
@@ -1137,6 +1520,8 @@ class MultilayerApp(QMainWindow):
         self.set_v("N", N)
         for card in self.cards:
             card.n_repeats = N
+        self.update_hybrid_boundary()
+        for card in self.cards:
             card.show_material()
         self.update_calculation()
 
@@ -1310,6 +1695,9 @@ class MultilayerApp(QMainWindow):
                          thickness_error=self.v("thick_error") / 100.0,
                          error_shape="uniform" if self.v("error_shape").startswith("uniform") else "gauss")
 
+    def realization_count(self, interface):
+        return self.v("realizations") if interface.thickness_error > 0 or interface.chaos > 0 else 1
+
     def ambient(self):
         """The medium above the stack as a Material (its σ is not used: the top layer's σ is the surface)."""
         return Material("ambient", self.v("V_vac"),
@@ -1344,8 +1732,20 @@ class MultilayerApp(QMainWindow):
                 text += f"  Chaos: every boundary's σ varies by ±{100 * interface.chaos:.0f} %."
             return text
         media = [(f"{m.name or '—'} upper", m) for m in self.materials] + [("substrate", self.substrate())]
-        parts = [f"{name} (σ {m.sigma:g} Å, {mix_text(m.profile)}): {interface.n_slices(m.sigma, m.profile) or 'sharp'}"
-                 for name, m in media]
+        N = self.v("N")
+        parts = []
+        for name, material in media:
+            low = high = material.sigma
+            if material.individual_sigma:
+                widths = material.roughnesses(N)[material.thicknesses(N) > 0]
+                if not widths.size:
+                    continue
+                low, high = widths.min(), widths.max()
+            sigma = f"{low:g}" if low == high else f"{low:g}–{high:g}"
+            min_slices = interface.n_slices(low, material.profile)
+            max_slices = interface.n_slices(high, material.profile)
+            sections = (min_slices or "sharp") if min_slices == max_slices else f"{min_slices}–{max_slices}"
+            parts.append(f"{name} (σ {sigma} Å, {mix_text(material.profile)}): {sections}")
         text = (f"Slices per boundary (erf ±4σ, lin ±√3σ, exp ±7σ — the widest step used — cut into slices "
                 f"≤ {interface.slice_thickness:g} Å):  " + "  ·  ".join(parts)
                 + ".  The flat middle of every layer is one more slice."
@@ -1356,6 +1756,10 @@ class MultilayerApp(QMainWindow):
 
     def q_values(self, q_top):
         return q_grid(q_top, self.v("q_min"), self.v("q_max_factor"), self.v("q_points"))
+
+    def measurement_footprint(self, which, q, k):
+        settings = {key: self.v(f"{which}_footprint_{key}") for key, *_ in FOOTPRINT_PARAMETERS}
+        return beam_footprint_factor(q, k, **settings)
 
     # ------------------------------------------------------------------ calculation + plots
     def set_xray_display(self, visible):
@@ -1397,8 +1801,7 @@ class MultilayerApp(QMainWindow):
             R_x_all = []
         d_max = self.limit_slice_thickness(q_highest)
         interface = self.interface()
-        random_parts = self.v("thick_error") > 0 or self.v("chaos") > 0
-        n_real = self.v("realizations") if random_parts else 1   # without random errors all structures are the same
+        n_real = self.realization_count(interface)
 
         # ---- every random structure (seed, seed+1, …): METHOD 1 + METHOD 2.1 / 2.2 (the optimizer's calls) ----
         k = self.v("k")
@@ -1438,8 +1841,13 @@ class MultilayerApp(QMainWindow):
         # ---- neutron R(q) ----
         panel, log_scale, decades = self.plots, self.v("R_scale") == "log", self.v("log_decades")
         a = panel.neutron
-        panel.draw_reflectivity(a, q, R, k, colors["neutron"], log_scale, decades, self.v("neutron_background"),
-                                measured_n, self.measured["neutron"] and self.measured["neutron"][0], band, curve_label)
+        footprint = self.measurement_footprint("neutron", q, k)
+        footprint_applied = np.any(footprint < 1)
+        panel.draw_reflectivity(a, q, R * footprint, k, colors["neutron"], log_scale, decades,
+                                self.v("neutron_background"), measured_n,
+                                self.measured["neutron"] and self.measured["neutron"][0],
+                                band * footprint if band is not None else None,
+                                curve_label + (" + footprint" if footprint_applied else ""))
         panel.add_range(a, 0.0, q_top, colors["range_ok"] if ok else colors["range_low"], colors["range_alpha"],
                         f"target range 0 … m·q<sub>c</sub> = {q_top:.4f} Å⁻¹")
         panel.add_vline(a, q_c, colors["q_c"], DASH, f"{qc_name} q<sub>c</sub> ({q_c:.4f} Å⁻¹)")
@@ -1448,10 +1856,10 @@ class MultilayerApp(QMainWindow):
         n_layers = sum(int(np.sum(m.thicknesses(N) > 0)) for m in self.materials)     # layers really in the stack
         style_plot(a, colors["axes"],
                    f"Neutrons · E = {self.v('energy'):.3f} meV · N = {N} ({n_layers} layers)<br>"
-                   f"⟨R⟩(0…m·q<sub>c,Ni</sub>) = {self.mean_R:.4f}"
+                   f"{'Intrinsic ' if footprint_applied else ''}⟨R⟩(0…m·q<sub>c,Ni</sub>) = {self.mean_R:.4f}"
                    + (f" ± {spread:.4f}" if n_real > 1 else "") + f" {'✓' if ok else '✗'} (target {target:.3f})<br>"
                    f"RMS deviation from target = {rms_text}"
-                   + (f" · {n_real} random structures, thickness error {self.v('thick_error'):g} %" if n_real > 1 else ""),
+                   + (f" · {n_real} random structures, poisson noize {self.v('thick_error'):g} %" if n_real > 1 else ""),
                    Q_LABEL, "Reflectivity <i>R</i>")
         panel.place_legend(a, "lower left" if log_scale else "upper right")
 
@@ -1474,11 +1882,12 @@ class MultilayerApp(QMainWindow):
             measured_x = self.measured_curve("xray")
             self.show_measured_info("xray", measured_x, q_x[-1])
             R_x_all = np.array(R_x_all)
-            band_x = tuple(np.percentile(R_x_all, (16, 84), axis=0)) if n_real > 1 else None
+            footprint_x = self.measurement_footprint("xray", q_x, k_x)
+            band_x = np.percentile(R_x_all, (16, 84), axis=0) * footprint_x if n_real > 1 else None
             a = panel.xray
-            panel.draw_reflectivity(a, q_x, R_x_all.mean(axis=0), k_x, colors["xray"], log_scale, decades,
+            panel.draw_reflectivity(a, q_x, R_x_all.mean(axis=0) * footprint_x, k_x, colors["xray"], log_scale, decades,
                                     self.v("xray_background"), measured_x, self.measured["xray"] and self.measured["xray"][0],
-                                    band_x, curve_label)
+                                    band_x, curve_label + (" + footprint" if np.any(footprint_x < 1) else ""))
             panel.add_vline(a, q_cx, colors["q_c"], DASH, f"{densest.name} q<sub>c</sub> ({q_cx:.4f} Å⁻¹)")
             style_plot(a, colors["axes"],
                        f"X-rays · λ = {wavelength:.4f} Å ({self.v('E_x'):.3f} keV)<br>"
@@ -1492,6 +1901,100 @@ class MultilayerApp(QMainWindow):
         self.calc_seconds = time.time() - started
 
     # ------------------------------------------------------------------ optimizer
+    def update_fit_controls(self, *_):
+        fit_sigma, drift_mode = self.fit_parameters.currentData() or (True, "fixed")
+        self.fit_sigma_mode.setEnabled(fit_sigma)
+        self.fit_drift_bound.setEnabled(drift_mode != "fixed")
+
+    def on_fit_sigma_mode_changed(self, _index):
+        individual = self.fit_sigma_mode.currentData()
+        for card in self.cards:
+            card.material.individual_sigma = individual
+            card.show_layer_sigmas(card.material.thicknesses(card.n_repeats))
+        self.schedule_update()
+
+    def start_roughness_fit(self):
+        if self.running:
+            return
+        if not self.materials:
+            self.lbl_status.setText("Add a material before fitting reflectivity.")
+            return
+        which = self.fit_beam.currentData()
+        beam = self.fit_beam.currentText()
+        curve = self.measured_curve(which)
+        if curve is None:
+            self.lbl_status.setText(f"Load a measured curve for {beam.lower()} in Beams & plots before fitting.")
+            return
+        if which == "xray" and not want_display_xray:
+            self.set_xray_display(True)
+        self.calc_timer.stop()
+        N = self.v("N")
+        _, q_top, _ = self.target_edge()
+        q_highest = max(self.v("q_min"), q_top * self.v("q_max_factor"))
+        if want_display_xray:
+            q_highest = max(q_highest, self.v("xq_max"))
+        self.limit_slice_thickness(q_highest)
+        interface = self.interface()
+        logarithmic = self.fit_scale.currentData()
+        individual = self.fit_sigma_mode.currentData()
+        fit_sigma, drift_mode = self.fit_parameters.currentData()
+        drift_bound = self.fit_drift_bound.value()
+        fit_name = self.fit_parameters.currentText().lower()
+        wavelength = self.v("lambda_x") if which == "xray" else None
+        wave_number = 2 * np.pi / wavelength if wavelength is not None else self.v("k")
+        footprint = self.measurement_footprint(which, curve[0], wave_number)
+        scale = "log₁₀(R)" if logarithmic else "linear R"
+        budget = self.fit_budget.value()
+
+        def on_step(evaluations, best):
+            self.lbl_status.setText(f"{beam} fit ({fit_name}) · {evaluations}/{budget} evaluations · "
+                                    f"best RMS in {scale} = {best:.5g}")
+            QApplication.processEvents()
+            return self.running
+
+        self.running = True
+        self.set_inputs_enabled(False)
+        self.btn_xray.setEnabled(False)
+        self.lbl_status.setText(f"Fitting {fit_name} to {beam.lower()}…")
+        try:
+            result = fit_roughness(
+                self.materials, N, self.ambient(), self.substrate(), interface, *curve,
+                wavelength=wavelength, footprint=footprint,
+                polarization=self.v("polarization"), background=self.v(f"{which}_background"),
+                logarithmic=logarithmic, realizations=self.realization_count(interface),
+                max_evaluations=budget, individual=individual, on_step=on_step,
+                fit_sigma=fit_sigma, drift_mode=drift_mode, drift_bound=drift_bound,
+            )
+        except ValueError as problem:
+            self.lbl_status.setText(str(problem))
+            self.schedule_update()
+            return
+        finally:
+            self.running = False
+            self.set_inputs_enabled(True)
+            self.btn_xray.setEnabled(True)
+
+        if fit_sigma:
+            for material, row in zip(self.materials, result.parameters[:-1]):
+                material.sigma = float(row[0])
+                material.profile = row[1:].copy()
+            if result.layer_sigmas is not None:
+                for material, values in zip(self.materials, result.layer_sigmas):
+                    material.layer_sigmas = values
+            for key, value in zip(("sigma_sub", "sub_erf", "sub_lin", "sub_exp"), result.parameters[-1]):
+                self.set_v(key, float(value))
+        drift_text = ""
+        if result.thickness_drifts is not None:
+            for material, slope in zip(self.materials, result.thickness_drifts):
+                material.thickness_drift = slope
+            slopes = (f"{result.thickness_drifts[0]:+.5f} (shared)" if drift_mode == "shared" else
+                      ", ".join(f"{material.name} {material.thickness_drift:+.5f}" for material in self.materials))
+            drift_text = f" · drift (%/period) {slopes}"
+        self.show_structure(N)
+        outcome = {"stopped": "Stopped", "limit": "Evaluation limit reached", "converged": "Fit complete"}[result.status]
+        self.lbl_status.setText(f"{outcome} · {beam} · {result.points} points · {result.evaluations} evaluations · "
+                                f"RMS in {scale}: {result.initial_rms:.5g} → {result.rms:.5g}{drift_text}")
+
     def set_hayter_mook(self):
         q_c, _, _ = self.target_edge()
         hayter_mook_start(self.materials, self.m, q_c)
@@ -1508,42 +2011,55 @@ class MultilayerApp(QMainWindow):
 
         current_N = self.v("N")
         N_start = self.v("N_start")
-        method = ArrayDescent if self.v("opt_params").startswith("thickness") else GradientDescent
-        for material in self.materials:
-            thicknesses = material.thicknesses(current_N)
-            layers = thicknesses[thicknesses > 0]  # Nonpositive entries are absent from the stack.
-            mean_thickness = layers.mean() if layers.size else 0.0
-            if method is ArrayDescent:
-                material.user = np.full(N_start, mean_thickness)
-                material.mode = "user"
-            else:
-                material.poly.fill(0.0)
-                material.poly[0] = mean_thickness
-                material.mode = "poly"
+        method = {cls.name: cls for cls in (ArrayDescent, GradientDescent, StackDescent)}[self.v("opt_params")]
+        if method is StackDescent:
+            self.calc_timer.stop()
+            q_highest = max(q[0], q[-1], self.v("xq_max") if want_display_xray else 0.0)
+            self.limit_slice_thickness(q_highest)
+        else:
+            for material in self.materials:
+                thicknesses = material.thicknesses(current_N)
+                layers = thicknesses[thicknesses > 0]  # Nonpositive entries are absent from the stack.
+                mean_thickness = layers.mean() if layers.size else 0.0
+                if method is ArrayDescent:
+                    material.user = np.full(N_start, mean_thickness)
+                    material.mode = "user"
+                else:
+                    material.poly.fill(0.0)
+                    material.poly[0] = mean_thickness
+                    material.mode = "poly"
+        interface = self.interface()
         gd = method(self.materials, N_start,
-                    self.ambient(), self.substrate(), self.interface(),
+                    self.ambient(), self.substrate(), interface,
                     q, q_top,
                     step=self.v("step"), step_decay=self.v("step_decay"),
                     d_min=self.v("d_min"), penalty_weight=self.v("penalty_weight"),
                     h=self.v("h"), beta1=self.v("beta1"), beta2=self.v("beta2"),
                     sort_layers=self.v("opt_order").startswith("thinner"),
-                    group_handicap=self.v("group_handicap"))
+                    group_handicap=self.v("group_handicap"), current_N=current_N,
+                    realizations=self.realization_count(interface))
         self.running = True
         self.set_inputs_enabled(False)
+        if method is StackDescent:
+            self.btn_xray.setEnabled(False)
         self.opt_started = time.time()
         self.last_refresh = 0.0
 
-        status = optimize(gd, self.v("target"), N_start, max(self.v("N_max"), N_start),
-                          self.v("growth"), self.v("max_iter"), self.v("patience"), self.v("min_gain"),
-                          self.on_optimizer_step)
-
-        self.running = False
-        self.set_inputs_enabled(True)
+        try:
+            status = optimize(gd, self.v("target"), N_start, max(self.v("N_max"), N_start),
+                              self.v("growth"), self.v("max_iter"), self.v("patience"), self.v("min_gain"),
+                              self.on_optimizer_step, max_stacks=self.v("max_stacks"))
+        finally:
+            self.running = False
+            self.set_inputs_enabled(True)
+            if method is StackDescent:
+                self.btn_xray.setEnabled(True)
         self.show_structure(gd.N)                      # recalculates -> self.mean_R of the final structure
         head = {"success": "✓ Target reached",
                 "n_max": "✗ N max reached without meeting the target — best result of the last N kept",
                 "stopped": "■ Stopped — best result of the current N kept"}[status]
-        self.lbl_status.setText(f"{head}: N = {gd.N} ({gd.N * len(self.materials)} layers), "
+        stacks = f" · stacks = {len(gd.counts)}" if method is StackDescent else ""
+        self.lbl_status.setText(f"{head}: N = {gd.N} ({gd.N * len(self.materials)} layers){stacks}, "
                                 f"⟨R⟩ = {self.mean_R:.4f} (target {self.v('target'):.3f}), "
                                 f"RMS deviation from target = {self.rms_R:.4f}, "
                                 f"{time.time() - self.opt_started:.0f} s, optimized: {gd.name}"
@@ -1553,10 +2069,12 @@ class MultilayerApp(QMainWindow):
 
     def on_optimizer_step(self, N, iteration, mean_R, best_R):
         """Called by optimize() every iteration. Returns False when Stop was pressed."""
-        grouped = self.v("opt_params").startswith("thickness") and self.v("group_handicap") > 0
+        mode = self.v("opt_params")
+        grouped = mode == ArrayDescent.name and self.v("group_handicap") > 0
         metric = "Grouped ⟨R⟩" if grouped else "⟨R⟩"
+        stacks = f" · stacks = {len(self.materials[0].stack)}" if mode == StackDescent.name else ""
         self.lbl_status.setText(
-            f"N = {N} ({N * len(self.materials)} layers) · iteration {iteration} · {metric} = {mean_R:.4f} "
+            f"N = {N} ({N * len(self.materials)} layers){stacks} · iteration {iteration} · {metric} = {mean_R:.4f} "
             f"(best at this N {best_R:.4f}) → target {self.v('target'):.3f} · "
             f"{time.time() - self.opt_started:.0f} s")
         # redraw entries and plots now and then (a redraw takes as long as one reflectivity calculation)

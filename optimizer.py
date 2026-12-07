@@ -6,6 +6,7 @@ optimizer.py — supermirror optimizer (no GUI code)
     GradientDescent           changes material.poly IN PLACE to raise ⟨R⟩ on 0 … m·q_c (few parameters)
     ArrayDescent              changes material.user IN PLACE: the thickness of every single layer is a parameter;
                               exact gradient of ⟨R⟩ for all of them from one extra pass (calculation.parratt)
+    StackDescent              fits shared blocks of periods, with a thickness per material and block
     group_thicknesses(d, %)   layers of nearly the same thickness -> one common thickness (their median)
     optimize(...)             the full search: gradient descent at N, then larger N, until ⟨R⟩ ≥ target
 
@@ -16,7 +17,8 @@ import math
 
 import numpy as np
 
-from calculation import Interface, build_stack, neutron_reflectivity, mean_reflectivity, critical_q
+from calculation import (Interface, build_stack, neutron_reflectivity, mean_reflectivity, critical_q,
+                         thickness_drift_offsets)
 
 
 # ==============================================================================
@@ -102,10 +104,10 @@ class GradientDescent:
     name = "polynomial coefficients"
 
     def prepare(self):
-        """Materials in linear or user mode become a polynomial (straight line / least-squares fit)."""
+        """Convert each material to a polynomial before optimizing its coefficients."""
         for mat in self.materials:
             if mat.mode != "poly":
-                mat.switch_to_poly()
+                mat.switch_to_poly(self.N)
 
     def snapshot(self):
         return [mat.poly.copy() for mat in self.materials]
@@ -265,7 +267,9 @@ class ArrayDescent:
         R, dR = neutron_reflectivity(potentials, thicknesses, self.q, roughness, gradient=True)
         self.mean_R = mean_reflectivity(R, self.q, self.q_top)
         d_mean_R = dR[:, self.inside].mean(axis=1)           # d⟨R⟩/d(real thickness), layers top first
-        d_mean_R = d_mean_R * self.interface.thickness_factors(d_mean_R.size)   # real = ideal × (1 + e)
+        offsets = thickness_drift_offsets(self.materials, self.N).ravel()
+        factors = np.maximum(0.0, self.interface.thickness_factors(d_mean_R.size, offsets))
+        d_mean_R *= factors
         per_material = d_mean_R.reshape(self.N, len(self.materials))           # period, material
 
         loss = 1.0 - self.mean_R
@@ -314,11 +318,185 @@ class ArrayDescent:
 
 
 # ==============================================================================
-# The full search
+# Thickness search with shared stack boundaries
 # ==============================================================================
-def optimize(gd, target, N_start, N_max, growth, max_iter, patience, min_gain, on_step):
+class StackDescent:
+    """One width per material per stack. Factor gradients are summed over the layers of each stack.
+
+    For the slices method, probe the complete stack widths by finite differences. Both methods
+    score the same realizations as the displayed mean, reusing their seeds at every evaluation.
+    With sort_layers enabled, complete stacks are ordered by period thickness, thickest at the top.
     """
-    gd: GradientDescent (polynomial coefficients) or ArrayDescent (every layer thickness).
+
+    name = "thickness per stack"
+
+    def __init__(self, materials, N, ambient, substrate, interface, q, q_top, *, step, step_decay,
+                 d_min, penalty_weight, h, beta1, beta2, current_N=None, realizations=1,
+                 sort_layers=True, **unused):
+        self.materials = materials
+        self.sort_layers = sort_layers
+        self.ambient, self.substrate = ambient, substrate
+        self.q = q[q <= q_top]
+        self.interfaces = [copy(interface) for _ in range(realizations)]
+        for offset, realization in enumerate(self.interfaces):
+            realization.seed += offset
+        self.factor = interface.method == "factor"
+        self.step, self.step_decay = step, step_decay
+        self.d_min, self.penalty_weight, self.h = d_min, penalty_weight, h
+        self.beta1, self.beta2 = beta1, beta2
+        self.N = N
+        self.mean_R = 0.0
+        initial = []
+        for material in materials:
+            values = material.thicknesses(N if current_N is None else current_N)
+            present = values[values > 0]
+            initial.append(max(1.0, float(present.mean()) if present.size else 0.0))
+        self.initial_widths = np.array(initial)[:, None]
+
+    def _apply_widths(self, widths):
+        for material, row in zip(self.materials, widths):
+            material.stack = tuple((int(count), float(width)) for count, width in zip(self.counts, row))
+            material.mode = "stack"
+
+    def _apply_partition(self):
+        if self.sort_layers:
+            order = np.argsort(-self.widths.sum(axis=0), kind="stable")
+            self.counts = self.counts[order]
+            self.widths = self.widths[:, order]
+            self.avg_grad = self.avg_grad[:, order]
+            self.avg_grad_sq = self.avg_grad_sq[:, order]
+        self.starts = np.cumsum(self.counts) - self.counts
+        self._apply_widths(self.widths)
+
+    def set_partition(self, N, saved=None):
+        """Scale a previous partition to a larger N, retaining its optimized per-layer widths."""
+        if saved is None:
+            counts, widths = np.array([N]), self.initial_widths.copy()
+        else:
+            counts, widths = saved
+            ends = np.cumsum(counts)
+            counts = np.diff(np.rint(ends * (N / ends[-1])).astype(int), prepend=0)
+            widths = widths.copy()
+        self.N, self.counts, self.widths = N, counts, widths
+        self.iteration = 0
+        self.avg_grad = np.zeros_like(widths)
+        self.avg_grad_sq = np.zeros_like(widths)
+        self._apply_partition()
+
+    def snapshot(self):
+        return self.counts.copy(), self.widths.copy()
+
+    def split(self, saved):
+        """Bisect the longest stack without changing the thickness of any layer at the split."""
+        counts, widths = saved
+        index = int(np.argmax(counts))
+        first = counts[index] // 2
+        split_counts = np.insert(counts, index + 1, counts[index] - first)
+        split_counts[index] = first
+        self.set_partition(self.N, (split_counts, np.insert(widths, index + 1, widths[:, index], axis=1)))
+
+    def reflectance(self, gradient=False):
+        mean = 0.0
+        layer_gradient = np.zeros((self.N, len(self.materials))) if gradient else None
+        if gradient:
+            offsets = thickness_drift_offsets(self.materials, self.N).ravel()
+        for interface in self.interfaces:
+            values, thicknesses, roughness = build_stack(self.materials, self.N, self.ambient,
+                                                         self.substrate, interface)
+            if gradient:
+                R, dR = neutron_reflectivity(values, thicknesses, self.q, roughness, gradient=True)
+                factors = np.maximum(0.0, interface.thickness_factors(dR.shape[0], offsets))
+                nominal_gradient = dR.mean(axis=1) * factors
+                layer_gradient += nominal_gradient.reshape(layer_gradient.shape)
+            else:
+                R = neutron_reflectivity(values, thicknesses, self.q, roughness)
+            mean += float(R.mean())
+        if gradient:
+            self.gradient = -np.add.reduceat(layer_gradient, self.starts, axis=0).T / len(self.interfaces)
+        return mean / len(self.interfaces)
+
+    def make_step(self):
+        if self.factor:
+            grad = self.gradient
+        else:
+            grad = np.empty_like(self.widths)
+            probe = self.widths.copy()
+            try:
+                for index in np.ndindex(probe.shape):
+                    probe[index] += self.h
+                    self._apply_widths(probe)
+                    grad[index] = (self.mean_R - self.reflectance()) / self.h
+                    probe[index] = self.widths[index]
+            finally:
+                self._apply_widths(self.widths)
+        if self.d_min > 0:
+            short = np.clip(self.d_min - self.widths, 0.0, None)
+            grad = grad - (2.0 * self.penalty_weight / self.d_min**2) * short * (self.counts / self.N)
+        self.iteration += 1
+        self.avg_grad = self.beta1 * self.avg_grad + (1 - self.beta1) * grad
+        self.avg_grad_sq = self.beta2 * self.avg_grad_sq + (1 - self.beta2) * grad**2
+        avg = self.avg_grad / (1 - self.beta1**self.iteration)
+        avg_sq = self.avg_grad_sq / (1 - self.beta2**self.iteration)
+        step = self.step / (1.0 + self.iteration / self.step_decay)
+        self.widths = np.maximum(1.0, self.widths - step * avg / (np.sqrt(avg_sq) + 1e-12))
+        self._apply_partition()
+
+
+def optimize_stacks(gd, target, N_start, N_max, growth, max_iter, patience, min_gain, on_step, max_stacks):
+    """Try increasing stack counts at each N within the per-N iteration budget."""
+    N = N_start
+    previous = {}
+    while True:
+        best_R, best = -math.inf, None
+        seeds = {}
+        iteration = 0
+        # Reserve a starting evaluation and at least one update per partition when possible.
+        stack_limit = min(N, max_stacks, max(1, max_iter // 2))
+        for count in range(1, stack_limit + 1):
+            if count == 1 or count in previous:
+                gd.set_partition(N, previous.get(count))
+            else:
+                gd.split(seeds[count - 1])
+
+            budget = (max_iter - iteration) // (stack_limit - count + 1)
+            partition_R, partition = -math.inf, gd.snapshot()
+            last_gain, no_gain = -math.inf, 0
+            for step in range(budget):
+                iteration += 1
+                gd.mean_R = gd.reflectance(gradient=gd.factor)
+                if gd.mean_R > partition_R:
+                    partition_R, partition = gd.mean_R, gd.snapshot()
+                if best is None or partition_R > best_R:
+                    best_R, best = partition_R, partition
+                if not on_step(N, iteration, gd.mean_R, best_R):
+                    gd.set_partition(N, best)
+                    gd.mean_R = best_R
+                    return "stopped"
+                if gd.mean_R >= target:
+                    return "success"
+                if gd.mean_R > last_gain + min_gain:
+                    last_gain, no_gain = gd.mean_R, 0
+                else:
+                    no_gain += 1
+                if no_gain >= patience or step + 1 == budget:
+                    break
+                gd.make_step()
+            seeds[count] = partition
+        if N >= N_max:
+            gd.set_partition(N, best)
+            gd.mean_R = best_R
+            return "n_max"
+        previous = seeds
+        N = min(N_max, max(N + 1, math.ceil(N * growth)))
+
+
+# ==============================================================================
+# The full search for polynomial and individual-layer widths
+# ==============================================================================
+def optimize(gd, target, N_start, N_max, growth, max_iter, patience, min_gain, on_step, *, max_stacks=8):
+    """
+    gd: GradientDescent (polynomial coefficients), ArrayDescent (every layer thickness),
+    or StackDescent (try up to max_stacks separate thickness groups at each N).
     0. gd.prepare(): GradientDescent turns linear / user thicknesses into polynomials; ArrayDescent
        turns every material into a thickness array of N values (in set_N).
     1. Gradient descent at the current N until ⟨R⟩ ≥ target (done), or until ⟨R⟩ has not
@@ -332,6 +510,8 @@ def optimize(gd, target, N_start, N_max, growth, max_iter, patience, min_gain, o
     returning False stops the search.
     Returns "success", "n_max" or "stopped". The result is left in the materials and in gd.N.
     """
+    if isinstance(gd, StackDescent):
+        return optimize_stacks(gd, target, N_start, N_max, growth, max_iter, patience, min_gain, on_step, max_stacks)
     gd.prepare()
     gd.set_N(N_start)
     use_groups = isinstance(gd, ArrayDescent) and gd.group_handicap > 0

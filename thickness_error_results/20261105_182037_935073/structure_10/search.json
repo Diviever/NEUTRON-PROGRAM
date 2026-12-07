@@ -1,0 +1,7 @@
+{
+  "status": "success",
+  "periods": 90,
+  "baseline_R": 0.9253003048079469,
+  "target_reached": true,
+  "initialization_seed": 2941778670
+}

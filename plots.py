@@ -443,28 +443,33 @@ def framed(widget, margin=3):
 # Small plot of a material card
 # ==============================================================================
 class MiniPlot(pg.PlotWidget):
-    """Thickness of a material in every period. Fixed view; the mouse wheel scrolls the list of cards."""
+    """Thickness of a material in every period. The mouse wheel scrolls the settings panel."""
 
     def __init__(self):
         super().__init__()
-        self.setFixedSize(210, 135)
+        self.setFixedHeight(135)
+        attributes = getattr(QtCore.Qt, "WidgetAttribute", QtCore.Qt)
+        self.setAttribute(attributes.WA_TransparentForMouseEvents)
         self.setMouseEnabled(x=False, y=False)
         for name in ("bottom", "left"):
             self.getAxis(name).enableAutoSIPrefix(False)
         self.hideButtons()
         self.setMenuEnabled(False)
 
-    def wheelEvent(self, event):
-        event.ignore()                                       # let the scroll area of the cards scroll
-
-    def draw(self, period, d, color, title):
+    def draw(self, period, d, color, title, steps=False, split=None):
         plot = self.getPlotItem()
         plot.clear()
         self.setBackground(colors["panel"])
-        plot.plot(period, d, pen=pen(color, 1.4), symbol="o" if d.size <= 150 else None, symbolSize=4,
-                  symbolPen=None, symbolBrush=brush(color))
+        if steps:
+            edges = np.arange(0.5, d.size + 1.5)
+            plot.plot(edges, d, pen=pen(color, 1.4), stepMode="center")
+        else:
+            plot.plot(period, d, pen=pen(color, 1.4), symbol="o" if d.size <= 150 else None, symbolSize=4,
+                      symbolPen=None, symbolBrush=brush(color))
         if np.any(d < 0):
             plot.addItem(pg.InfiniteLine(pos=0.0, angle=0, pen=pen(colors["warning"], 1.0, DASH), movable=False))
+        if split is not None:
+            plot.addItem(pg.InfiniteLine(pos=split, angle=90, pen=pen(colors["axes"], 1.0, DASH), movable=False))
         style_plot(plot, colors["axes"], title, "period  (1 = top)", "d (Å)",
                    title_size="8pt", label_size="7pt", tick_size=6.5)
         low, high = min(float(d.min()), 0.0 if np.any(d < 0) else float(d.min())), float(d.max())
