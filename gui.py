@@ -822,12 +822,18 @@ PARAMETERS = [
      "thickness of every layer: every element of each material's thickness array (user-determined mode) moves on its own, "
      "with the exact gradient from one extra pass of the recursion (roughness by the factor method). "
      "polynomial coefficients: few parameters d(t) = c0 + c1·t + …, gradient by finite differences. "
-     "thickness per stack: increase the number of stacks at each N and fit one layer thickness per material and stack"),
-    ("max_stacks",     "Max stacks / N",             8,              1,       100,      1,       0,   "search",
-     "Only for 'thickness per stack'. The search starts with one stack at each N and shares the iteration budget across stack counts."),
+     "thickness per stack: fit shared periodic Bragg stacks (either growing up to Max stacks / N, or keeping a fixed number of stacks)"),
+    ("stack_mode",     "Stack count mode",           ("up to max stacks", "fixed number of stacks"), None, None, None, None, "search",
+     "Only for 'thickness per stack'. up to max stacks: starts with 1 stack at each N and splits up to Max stacks / N. "
+     "fixed number of stacks: keeps exactly Fixed stacks periodic stacks at every N, optimizing both stack thicknesses "
+     "and how periods are distributed among the stacks."),
+    ("max_stacks",     "Max stacks / N",             8,              1,       500,      1,       0,   "search",
+     "Only for 'thickness per stack'. In 'up to max stacks' mode, the largest number of stacks tried at each N; "
+     "in 'fixed number of stacks' mode, the exact number of stacks kept in the structure (N start is raised to this if smaller)."),
     ("opt_order",      "Layer order",                ("thinner toward the substrate", "free"), None, None, None, None, "search",
-     "In the layer search, sort thicknesses within each material. In the stack search, sort complete stacks by the "
-     "sum of the material thicknesses in one period. The thinnest goes next to the substrate. Choose free to keep the order."),
+     "In the layer search, sort thicknesses within each material. In the stack search, order complete stacks by total "
+     "period thickness and project each material onto a non-increasing sequence so no material inverts across shared stack "
+     "boundaries. The thinnest goes next to the substrate. Choose free to keep the order."),
     ("group_handicap", "Group handicap (%)",         5.0,            0.0,     50.0,     0.5,     1,   "search",
      "Only for 'thickness of every layer'. The target and final result use a grouped copy of the working thicknesses. "
      "For each material the grouping starts from the top: "
@@ -887,6 +893,7 @@ class MultilayerApp(QMainWindow):
         self.materials = []                                  # list of Material — the structure
         self.cards = []                                      # one LayerCard per material (same order)
         self.params = {}                                     # key -> entry widget, for every PARAMETERS row
+        self.param_labels = {}                               # key -> QLabel, for dynamic labels (e.g. stack mode)
         self.reference = [row[:] for row in M_REFERENCE]     # editable copy of the reference table
         self.m = 2.0                                         # supermirror m
         self.running = False                                 # True while the optimizer loop runs
@@ -999,6 +1006,8 @@ class MultilayerApp(QMainWindow):
         self.params["file_order"].currentIndexChanged.connect(lambda *_: self.load_sheet())
         self.params["file_sigma"].valueChanged.connect(lambda *_: self.load_sheet())
         self.params["theme"].currentIndexChanged.connect(lambda *_: self.apply_theme())
+        self.params["opt_params"].currentIndexChanged.connect(lambda *_: self.update_optimizer_controls())
+        self.params["stack_mode"].currentIndexChanged.connect(lambda *_: self.update_optimizer_controls())
         self.setAcceptDrops(True)                            # an .xlsx can be dropped anywhere on the window
         self.reload_library()
         for key, label, start, lo, hi, step, dec, group, tip in PARAMETERS:
@@ -1011,6 +1020,7 @@ class MultilayerApp(QMainWindow):
         self.add_material(Material("Ni", NI_POTENTIAL, linear=(40.0, 200.0), epsilon=EPS_NI, sigma=3.0))
         self.add_material(Material("Ti", -0.0490, linear=(40.0, 200.0), epsilon=EPS_TI, sigma=3.0))
         self.on_m_changed(self.v("m"))
+        self.update_optimizer_controls()
         self.apply_theme()
         QTimer.singleShot(50, self.update_calculation)
 
@@ -1059,6 +1069,7 @@ class MultilayerApp(QMainWindow):
             grid.addWidget(text, i, 0)
             grid.addWidget(widget, i, 1)
             self.params[key] = widget
+            self.param_labels[key] = text
         return box, grid
 
     def add_full_row(self, grid, widget):
@@ -1995,6 +2006,18 @@ class MultilayerApp(QMainWindow):
         self.lbl_status.setText(f"{outcome} · {beam} · {result.points} points · {result.evaluations} evaluations · "
                                 f"RMS in {scale}: {result.initial_rms:.5g} → {result.rms:.5g}{drift_text}")
 
+    def update_optimizer_controls(self):
+        """Enable only the search controls used by the chosen optimizer and stack mode."""
+        mode = self.v("opt_params")
+        is_array = mode == ArrayDescent.name
+        is_stack = mode == StackDescent.name
+        fixed_stacks = is_stack and self.v("stack_mode") == "fixed number of stacks"
+        self.params["stack_mode"].setEnabled(is_stack)
+        self.params["max_stacks"].setEnabled(is_stack)
+        self.param_labels["max_stacks"].setText("Fixed stacks:" if fixed_stacks else "Max stacks / N:")
+        self.params["group_handicap"].setEnabled(is_array)
+        self.params["opt_order"].setEnabled(is_array or is_stack)
+
     def set_hayter_mook(self):
         q_c, _, _ = self.target_edge()
         hayter_mook_start(self.materials, self.m, q_c)
@@ -2012,7 +2035,10 @@ class MultilayerApp(QMainWindow):
         current_N = self.v("N")
         N_start = self.v("N_start")
         method = {cls.name: cls for cls in (ArrayDescent, GradientDescent, StackDescent)}[self.v("opt_params")]
+        fixed_stacks = method is StackDescent and self.v("stack_mode") == "fixed number of stacks"
         if method is StackDescent:
+            if fixed_stacks:
+                N_start = max(N_start, self.v("max_stacks"))
             self.calc_timer.stop()
             q_highest = max(q[0], q[-1], self.v("xq_max") if want_display_xray else 0.0)
             self.limit_slice_thickness(q_highest)
@@ -2048,7 +2074,8 @@ class MultilayerApp(QMainWindow):
         try:
             status = optimize(gd, self.v("target"), N_start, max(self.v("N_max"), N_start),
                               self.v("growth"), self.v("max_iter"), self.v("patience"), self.v("min_gain"),
-                              self.on_optimizer_step, max_stacks=self.v("max_stacks"))
+                              self.on_optimizer_step, max_stacks=self.v("max_stacks"),
+                              fixed_stacks=fixed_stacks)
         finally:
             self.running = False
             self.set_inputs_enabled(True)
@@ -2058,7 +2085,12 @@ class MultilayerApp(QMainWindow):
         head = {"success": "✓ Target reached",
                 "n_max": "✗ N max reached without meeting the target — best result of the last N kept",
                 "stopped": "■ Stopped — best result of the current N kept"}[status]
-        stacks = f" · stacks = {len(gd.counts)}" if method is StackDescent else ""
+        stacks = ""
+        if method is StackDescent:
+            counts_text = (f" ({'+'.join(str(int(c)) for c in gd.counts)} periods)"
+                           if len(gd.counts) <= 10 else "")
+            mode_note = " fixed" if fixed_stacks else ""
+            stacks = f" · stacks = {len(gd.counts)}{mode_note}{counts_text}"
         self.lbl_status.setText(f"{head}: N = {gd.N} ({gd.N * len(self.materials)} layers){stacks}, "
                                 f"⟨R⟩ = {self.mean_R:.4f} (target {self.v('target'):.3f}), "
                                 f"RMS deviation from target = {self.rms_R:.4f}, "

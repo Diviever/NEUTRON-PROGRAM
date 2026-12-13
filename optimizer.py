@@ -320,12 +320,72 @@ class ArrayDescent:
 # ==============================================================================
 # Thickness search with shared stack boundaries
 # ==============================================================================
+def project_decreasing(values, weights=None):
+    """
+    Weighted Euclidean projection of `values` onto the non-increasing cone y[0] ≥ y[1] ≥ … ≥ y[K−1]
+    using the Pool Adjacent Violators Algorithm (PAVA) in O(K) time.
+    """
+    values = np.asarray(values, dtype=float)
+    n = values.size
+    if n <= 1:
+        return values.copy()
+    w = np.ones(n, dtype=float) if weights is None else np.asarray(weights, dtype=float)
+
+    blocks = []                                               # [start, end, weighted_sum, total_weight]
+    for i in range(n):
+        blocks.append([i, i + 1, float(values[i] * w[i]), float(w[i])])
+        while len(blocks) >= 2:
+            prev, curr = blocks[-2], blocks[-1]
+            if prev[2] / prev[3] < curr[2] / curr[3]:
+                prev[1] = curr[1]
+                prev[2] += curr[2]
+                prev[3] += curr[3]
+                blocks.pop()
+            else:
+                break
+
+    out = np.empty(n, dtype=float)
+    for start, end, wsum, wtot in blocks:
+        out[start:end] = wsum / wtot
+    return out
+
+
+def scale_stack_counts(counts, total):
+    """Scale positive integer period counts to sum to `total` (each ≥ 1), preserving proportions."""
+    counts = np.asarray(counts, dtype=float)
+    n_stacks = counts.size
+    if total <= n_stacks:
+        return np.ones(total, dtype=int)
+    weights = np.maximum(counts, 0.0)
+    if weights.sum() <= 0:
+        weights = np.ones(n_stacks)
+    raw = weights / weights.sum() * total
+    floored = np.maximum(np.floor(raw).astype(int), 1)
+    diff = int(total) - int(floored.sum())
+    if diff > 0:
+        remainder = raw - floored
+        for i in np.argsort(-remainder)[:diff]:
+            floored[i] += 1
+    elif diff < 0:
+        remainder = raw - floored
+        need = -diff
+        for i in np.argsort(remainder):
+            if need <= 0:
+                break
+            take = min(need, int(floored[i]) - 1)
+            floored[i] -= take
+            need -= take
+    return floored
+
+
 class StackDescent:
     """One width per material per stack. Factor gradients are summed over the layers of each stack.
 
     For the slices method, probe the complete stack widths by finite differences. Both methods
     score the same realizations as the displayed mean, reusing their seeds at every evaluation.
-    With sort_layers enabled, complete stacks are ordered by period thickness, thickest at the top.
+    With sort_layers enabled, complete stacks are ordered by period thickness (thickest at the top)
+    and each material's widths are projected onto a non-increasing sequence so no material inverts
+    across shared stack boundaries.
     """
 
     name = "thickness per stack"
@@ -365,23 +425,44 @@ class StackDescent:
             self.widths = self.widths[:, order]
             self.avg_grad = self.avg_grad[:, order]
             self.avg_grad_sq = self.avg_grad_sq[:, order]
+            for m in range(self.widths.shape[0]):
+                self.widths[m] = project_decreasing(self.widths[m], self.counts)
         self.starts = np.cumsum(self.counts) - self.counts
         self._apply_widths(self.widths)
 
     def set_partition(self, N, saved=None):
         """Scale a previous partition to a larger N, retaining its optimized per-layer widths."""
         if saved is None:
-            counts, widths = np.array([N]), self.initial_widths.copy()
+            counts, widths = np.array([N], dtype=int), self.initial_widths.copy()
         else:
             counts, widths = saved
-            ends = np.cumsum(counts)
-            counts = np.diff(np.rint(ends * (N / ends[-1])).astype(int), prepend=0)
-            widths = widths.copy()
-        self.N, self.counts, self.widths = N, counts, widths
+            counts = scale_stack_counts(counts, N)
+            widths = widths[:, :counts.size].copy()
+        self.N, self.counts, self.widths = int(N), counts, widths
         self.iteration = 0
         self.avg_grad = np.zeros_like(widths)
         self.avg_grad_sq = np.zeros_like(widths)
         self._apply_partition()
+
+    def init_fixed_partition(self, N, n_stacks):
+        """Initialize K = min(n_stacks, N) Bragg-spaced stacks covering the target q range."""
+        N = int(N)
+        k = max(1, min(int(n_stacks), N))
+        n_materials = len(self.materials)
+        q_c_avg = critical_q(float(np.mean([mat.potential for mat in self.materials])))
+        q_c_sub = critical_q(self.substrate.potential)
+        q_min = float(self.q[0]) if self.q.size else 0.001
+        q_top = float(self.q[-1]) if self.q.size else max(q_min * 2.0, 0.04)
+        q_lo = max(max(q_c_avg, q_c_sub) * 1.08, q_min)
+        q_hi = max(q_top, q_lo * 1.05)
+
+        edges = np.linspace(q_lo, q_hi, k + 1)
+        q_centers = 0.5 * (edges[:-1] + edges[1:])
+        weights = np.maximum(edges[1:] ** 4 - edges[:-1] ** 4, 1e-12)
+        counts = scale_stack_counts(weights, N)
+        periods = 2.0 * np.pi / np.sqrt(np.maximum(q_centers**2 - q_c_avg**2, 1e-10))
+        widths = np.maximum(1.0, np.repeat((periods / n_materials)[None, :], n_materials, axis=0))
+        self.set_partition(N, (counts, widths))
 
     def snapshot(self):
         return self.counts.copy(), self.widths.copy()
@@ -394,6 +475,66 @@ class StackDescent:
         split_counts = np.insert(counts, index + 1, counts[index] - first)
         split_counts[index] = first
         self.set_partition(self.N, (split_counts, np.insert(widths, index + 1, widths[:, index], axis=1)))
+
+    def _loss_for_counts(self, counts):
+        """Evaluate loss = 1 − ⟨R⟩ + thin-layer penalty for a candidate period partition."""
+        old_counts, old_starts = self.counts, self.starts
+        self.counts = counts
+        self.starts = np.cumsum(counts) - counts
+        self._apply_widths(self.widths)
+        try:
+            mean_R = self.reflectance(gradient=False)
+        finally:
+            self.counts, self.starts = old_counts, old_starts
+            self._apply_widths(self.widths)
+        loss = 1.0 - mean_R
+        if self.d_min > 0:
+            short = np.clip(self.d_min - self.widths, 0.0, None)
+            loss += self.penalty_weight * float(np.sum(short**2 * counts[None, :])) / (self.N * self.d_min**2)
+        return loss
+
+    def rebalance_counts(self):
+        """Try transferring periods between stacks while keeping sum(counts) = N and every count ≥ 1."""
+        n_stacks = self.counts.size
+        if n_stacks <= 1 or self.N <= n_stacks:
+            return False
+        best_counts = self.counts.copy()
+        best_loss = self._loss_for_counts(best_counts)
+
+        coarse = max(1, int(round(self.N / (6 * n_stacks) / (1.0 + self.iteration / 35.0))))
+        deltas = [coarse, 1] if coarse > 1 else [1]
+
+        pairs = []
+        for s in range(n_stacks - 1):
+            pairs.append((s, s + 1))
+            pairs.append((s + 1, s))
+        if n_stacks >= 3:
+            largest, smallest = int(np.argmax(best_counts)), int(np.argmin(best_counts))
+            if abs(largest - smallest) > 1:
+                pairs.append((largest, smallest))
+                pairs.append((smallest, largest))
+
+        for delta in deltas:
+            best_move = None
+            for src, dst in pairs:
+                if best_counts[src] - delta < 1:
+                    continue
+                cand = best_counts.copy()
+                cand[src] -= delta
+                cand[dst] += delta
+                cand_loss = self._loss_for_counts(cand)
+                if cand_loss < best_loss - 1e-6:
+                    best_loss = cand_loss
+                    best_move = cand
+            if best_move is not None:
+                best_counts = best_move
+                break
+
+        if not np.array_equal(best_counts, self.counts):
+            self.counts = best_counts
+            self._apply_partition()
+            return True
+        return False
 
     def reflectance(self, gradient=False):
         mean = 0.0
@@ -442,8 +583,53 @@ class StackDescent:
         self._apply_partition()
 
 
-def optimize_stacks(gd, target, N_start, N_max, growth, max_iter, patience, min_gain, on_step, max_stacks):
-    """Try increasing stack counts at each N within the per-N iteration budget."""
+def optimize_fixed_stacks(gd, target, N_start, N_max, growth, max_iter, patience, min_gain, on_step, n_stacks):
+    """Optimize a multi-stack mirror with a fixed number of periodic stacks at each N."""
+    N = N_start
+    saved = None
+    rebalance_every = 6 if gd.factor else 10
+    while True:
+        target_k = max(1, min(int(n_stacks), N))
+        if saved is None or saved[0].size != target_k:
+            gd.init_fixed_partition(N, target_k)
+        else:
+            gd.set_partition(N, saved)
+
+        best_R, best = -math.inf, gd.snapshot()
+        last_gain, no_gain = -math.inf, 0
+        for iteration in range(1, max_iter + 1):
+            gd.mean_R = gd.reflectance(gradient=gd.factor)
+            if gd.mean_R > best_R:
+                best_R, best = gd.mean_R, gd.snapshot()
+            if not on_step(N, iteration, gd.mean_R, best_R):
+                gd.set_partition(N, best)
+                gd.mean_R = best_R
+                return "stopped"
+            if gd.mean_R >= target:
+                return "success"
+            if gd.mean_R > last_gain + min_gain:
+                last_gain, no_gain = gd.mean_R, 0
+            else:
+                no_gain += 1
+            if no_gain >= patience or iteration == max_iter:
+                break
+            gd.make_step()
+            if gd.iteration % rebalance_every == 0:
+                gd.rebalance_counts()
+        if N >= N_max:
+            gd.set_partition(N, best)
+            gd.mean_R = best_R
+            return "n_max"
+        saved = best
+        N = min(N_max, max(N + 1, math.ceil(N * growth)))
+
+
+def optimize_stacks(gd, target, N_start, N_max, growth, max_iter, patience, min_gain, on_step,
+                    max_stacks, fixed_stacks=False):
+    """Try increasing stack counts at each N, or keep a fixed stack count when fixed_stacks is True."""
+    if fixed_stacks:
+        return optimize_fixed_stacks(gd, target, N_start, N_max, growth, max_iter, patience, min_gain,
+                                     on_step, max_stacks)
     N = N_start
     previous = {}
     while True:
@@ -493,10 +679,11 @@ def optimize_stacks(gd, target, N_start, N_max, growth, max_iter, patience, min_
 # ==============================================================================
 # The full search for polynomial and individual-layer widths
 # ==============================================================================
-def optimize(gd, target, N_start, N_max, growth, max_iter, patience, min_gain, on_step, *, max_stacks=8):
+def optimize(gd, target, N_start, N_max, growth, max_iter, patience, min_gain, on_step, *,
+             max_stacks=8, fixed_stacks=False):
     """
     gd: GradientDescent (polynomial coefficients), ArrayDescent (every layer thickness),
-    or StackDescent (try up to max_stacks separate thickness groups at each N).
+    or StackDescent (try up to max_stacks separate thickness groups, or keep a fixed stack count).
     0. gd.prepare(): GradientDescent turns linear / user thicknesses into polynomials; ArrayDescent
        turns every material into a thickness array of N values (in set_N).
     1. Gradient descent at the current N until ⟨R⟩ ≥ target (done), or until ⟨R⟩ has not
@@ -511,7 +698,8 @@ def optimize(gd, target, N_start, N_max, growth, max_iter, patience, min_gain, o
     Returns "success", "n_max" or "stopped". The result is left in the materials and in gd.N.
     """
     if isinstance(gd, StackDescent):
-        return optimize_stacks(gd, target, N_start, N_max, growth, max_iter, patience, min_gain, on_step, max_stacks)
+        return optimize_stacks(gd, target, N_start, N_max, growth, max_iter, patience, min_gain, on_step,
+                               max_stacks, fixed_stacks=fixed_stacks)
     gd.prepare()
     gd.set_N(N_start)
     use_groups = isinstance(gd, ArrayDescent) and gd.group_handicap > 0
